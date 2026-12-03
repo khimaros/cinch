@@ -1,0 +1,1505 @@
+"""end-to-end tests for cinch running in a user namespace with real chown."""
+
+import grp
+import os
+import pwd
+import shutil
+import socket
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+BIN_PATH = Path(os.environ.get("CINCH_BIN", "target/debug/cinch")).resolve()
+STATE_REL = "var/lib/cinch"
+SSH_STUB_BODY = "#!/bin/sh\nshift\nexec sh -c \"$*\"\n"
+DEFAULT_CONF = (
+    'hosts = ["alpha"]\n'
+    'layers = ["common", "hosts/{host}"]\n'
+    'env = ["TEST_PASS"]\n'
+    'state = "var/lib/cinch"\n'
+)
+
+
+def pick_non_root_user():
+    """pick a real non-root user present in /etc/passwd with uid < 65534."""
+    for name in ("www-data", "daemon", "mail", "sync", "bin", "sys"):
+        try:
+            entry = pwd.getpwnam(name)
+            if 0 < entry.pw_uid < 65534 and 0 < entry.pw_gid < 65534:
+                grp.getgrgid(entry.pw_gid)
+                return entry
+        except KeyError:
+            continue
+    for entry in pwd.getpwall():
+        if 0 < entry.pw_uid < 65534 and 0 < entry.pw_gid < 65534:
+            try:
+                grp.getgrgid(entry.pw_gid)
+                return entry
+            except KeyError:
+                continue
+    raise RuntimeError("no suitable non-root user found in /etc/passwd")
+
+
+def pick_second_user(exclude_uid):
+    """pick a second real non-root user distinct from exclude_uid."""
+    for name in ("daemon", "www-data", "mail", "sync", "bin", "sys"):
+        try:
+            entry = pwd.getpwnam(name)
+            if 0 < entry.pw_uid < 65534 and 0 < entry.pw_gid < 65534 and entry.pw_uid != exclude_uid:
+                grp.getgrgid(entry.pw_gid)
+                return entry
+        except KeyError:
+            continue
+    for entry in pwd.getpwall():
+        if 0 < entry.pw_uid < 65534 and 0 < entry.pw_gid < 65534 and entry.pw_uid != exclude_uid:
+            try:
+                grp.getgrgid(entry.pw_gid)
+                return entry
+            except KeyError:
+                continue
+    raise RuntimeError("no second non-root user found in /etc/passwd")
+
+
+def write_text(path, content, mode=0o644):
+    """create parent directories, write ascii text, and apply exact mode."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, mode)
+
+
+def file_mode(path):
+    """return permission bits of path without following symlinks."""
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+def snapshot_tree(root, ignore_prefix=None):
+    """capture relative paths, types, modes, owners, and contents under root."""
+    snap = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not ignore_prefix
+            or not str(rel_dir / d).lstrip("./").startswith(ignore_prefix)
+        )
+        for name in sorted(dirnames) + sorted(filenames):
+            full = Path(dirpath) / name
+            rel = str(full.relative_to(root))
+            if ignore_prefix and rel.startswith(ignore_prefix):
+                continue
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                body = ("link", os.readlink(full))
+            elif stat.S_ISDIR(st.st_mode):
+                body = ("dir", None)
+            else:
+                body = ("file", full.read_bytes())
+            snap[rel] = (stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid, body)
+    return snap
+
+
+class CinchE2ETest(unittest.TestCase):
+    """end-to-end tests covering requirements R1 through R18."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="cinch-e2e-"))
+        self.repo = self.tmp / "repo"
+        self.root = self.tmp / "root"
+        self.cache = self.tmp / "cache"
+        self.repo.mkdir()
+        self.root.mkdir(mode=0o755)
+        self.cache.mkdir()
+        write_text(self.repo / "cinch.toml", DEFAULT_CONF)
+        self.ssh_stub = self.tmp / "ssh-stub"
+        write_text(self.ssh_stub, SSH_STUB_BODY, mode=0o755)
+        self.user = pick_non_root_user()
+        self.other = pick_second_user(self.user.pw_uid)
+
+    def tearDown(self):
+        for dirpath, _, _ in os.walk(self.tmp):
+            try:
+                os.chmod(dirpath, 0o700)
+            except OSError:
+                pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_cinch(self, args, extra_env=None, check=True, use_root=True, stdin_text=""):
+        """invoke cinch against the test repo and optional scratch root."""
+        env = os.environ.copy()
+        env["XDG_CACHE_HOME"] = str(self.cache)
+        env["CINCH_SSH"] = str(self.ssh_stub)
+        env.pop("CINCH_DRYRUN", None)
+        env.pop("CINCH_BATCH", None)
+        env.pop("DRYRUN", None)
+        if extra_env:
+            env.update(extra_env)
+        cmd = [str(BIN_PATH), "-C", str(self.repo)]
+        if use_root:
+            cmd.extend(["--root", str(self.root)])
+        cmd.extend(args)
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            input=stdin_text,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if check and proc.returncode != 0:
+            self.fail(
+                f"cinch failed (rc={proc.returncode}):\n"
+                f"cmd: {cmd}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+            )
+        return proc
+
+    def test_checkout_modes_and_existing_dirs(self):
+        """R3, R7: 664/775 checkout installs 644/755; existing dirs keep modes."""
+        for rel, mode in (("etc", 0o750), ("usr", 0o751), ("root", 0o700)):
+            d = self.root / rel
+            d.mkdir(mode=mode)
+            os.chmod(d, mode)
+        os.chmod(self.root, 0o755)
+
+        write_text(self.repo / "common/overlay/etc/app.conf", "a=1\n", 0o664)
+        write_text(
+            self.repo / "common/overlay/usr/local/bin/tool", "#!/bin/sh\n", 0o775
+        )
+        write_text(self.repo / "common/overlay/root/.profile", "x=1\n", 0o664)
+
+        self.run_cinch(["-y", "push"])
+
+        self.assertEqual(file_mode(self.root / "etc/app.conf"), 0o644)
+        self.assertEqual(file_mode(self.root / "usr/local/bin/tool"), 0o755)
+        self.assertEqual(file_mode(self.root / "root/.profile"), 0o644)
+        self.assertEqual(file_mode(self.root), 0o755)
+        self.assertEqual(file_mode(self.root / "etc"), 0o750)
+        self.assertEqual(file_mode(self.root / "usr"), 0o751)
+        self.assertEqual(file_mode(self.root / "root"), 0o700)
+        self.assertEqual(file_mode(self.root / "usr/local"), 0o755)
+        self.assertEqual(file_mode(self.root / "usr/local/bin"), 0o755)
+
+    def test_checkout_owner_does_not_leak(self):
+        """R3: checkout files owned by non-root install root:root."""
+        src = self.repo / "common/overlay/etc/owned.conf"
+        write_text(src, "owned\n", 0o644)
+        os.chown(src, self.user.pw_uid, self.user.pw_gid)
+
+        self.run_cinch(["-y", "push"])
+
+        st = os.lstat(self.root / "etc/owned.conf")
+        self.assertEqual((st.st_uid, st.st_gid), (0, 0))
+
+    def test_home_user_ownership_and_untouched_home(self):
+        """R4, R7: home/<user>/ belongs to user; rest of home is untouched."""
+        uname = self.user.pw_name
+        home_dir = self.root / "home" / uname
+        home_dir.mkdir(parents=True)
+        os.chmod(home_dir, 0o750)
+        os.chown(home_dir, self.user.pw_uid, self.user.pw_gid)
+        untouched = home_dir / "keep.txt"
+        write_text(untouched, "untouched\n", 0o600)
+        os.chown(untouched, self.user.pw_uid, self.user.pw_gid)
+
+        write_text(
+            self.repo / f"common/overlay/home/{uname}/.bashrc", "alias l=ls\n"
+        )
+        write_text(
+            self.repo / "common/overlay/home/nosuchuser99/.bashrc", "hi\n"
+        )
+
+        proc = self.run_cinch(["-y", "push"])
+
+        st = os.lstat(home_dir / ".bashrc")
+        self.assertEqual((st.st_uid, st.st_gid), (self.user.pw_uid, self.user.pw_gid))
+        self.assertEqual(file_mode(home_dir), 0o750)
+        self.assertEqual(untouched.read_text(), "untouched\n")
+        self.assertEqual(file_mode(untouched), 0o600)
+
+        ghost = os.lstat(self.root / "home/nosuchuser99/.bashrc")
+        self.assertEqual((ghost.st_uid, ghost.st_gid), (0, 0))
+        self.assertIn("nosuchuser99", proc.stderr)
+
+    def test_private_checkout_mode_and_perms_rules(self):
+        """R3, R4, R5, R7: 0600 checkout normalizes to 0644; perms enforce rules."""
+        uname = self.user.pw_name
+        oname = self.other.pw_name
+        ogrp = grp.getgrgid(self.other.pw_gid).gr_name
+
+        # pre-create /root with loose mode to ensure perms rule tightens it
+        (self.root / "root").mkdir(mode=0o755)
+        os.chmod(self.root / "root", 0o755)
+
+        write_text(self.repo / "common/overlay/etc/plain.conf", "pub\n", 0o600)
+        write_text(self.repo / "common/overlay/root/secret", "sec\n", 0o644)
+        write_text(self.repo / "common/overlay/etc/wireguard/wg0.conf", "k\n", 0o644)
+        write_text(
+            self.repo / "common/overlay/etc/wireguard/up.sh", "#!/bin/sh\n", 0o755
+        )
+        write_text(
+            self.repo / f"common/overlay/home/{uname}/.ssh/id", "key\n", 0o644
+        )
+        write_text(
+            self.repo / f"common/overlay/home/{uname}/sub/.ssh/f", "no\n", 0o644
+        )
+        write_text(self.repo / "common/overlay/srv/www/index.html", "hi\n", 0o644)
+        write_text(
+            self.repo / "common/perms",
+            (
+                "# perms rules\n"
+                "root root root 0600\n"
+                "etc/wireguard root root 0600\n"
+                "home/*/.ssh - - 0600\n"
+                f"srv/www {oname} {ogrp} -\n"
+            ),
+        )
+        # host layer overrides a specific path under wireguard
+        write_text(
+            self.repo / "hosts/alpha/overlay/etc/wireguard/pub.txt", "p\n", 0o644
+        )
+        write_text(
+            self.repo / "hosts/alpha/perms",
+            "etc/wireguard/pub.txt root root 0644\n",
+        )
+
+        self.run_cinch(["-y", "push"])
+
+        self.assertEqual(file_mode(self.root / "etc/plain.conf"), 0o644)
+        self.assertEqual(file_mode(self.root / "root"), 0o700)
+        self.assertEqual(file_mode(self.root / "root/secret"), 0o600)
+        self.assertEqual(file_mode(self.root / "etc/wireguard"), 0o700)
+        self.assertEqual(file_mode(self.root / "etc/wireguard/wg0.conf"), 0o600)
+        self.assertEqual(file_mode(self.root / "etc/wireguard/up.sh"), 0o700)
+        self.assertEqual(file_mode(self.root / "etc/wireguard/pub.txt"), 0o644)
+        self.assertEqual(file_mode(self.root / f"home/{uname}/.ssh"), 0o700)
+        self.assertEqual(file_mode(self.root / f"home/{uname}/.ssh/id"), 0o600)
+        self.assertEqual(file_mode(self.root / f"home/{uname}/sub/.ssh/f"), 0o644)
+
+        www_st = os.lstat(self.root / "srv/www/index.html")
+        self.assertEqual((www_st.st_uid, www_st.st_gid), (self.other.pw_uid, self.other.pw_gid))
+        self.assertEqual(file_mode(self.root / "srv/www/index.html"), 0o644)
+
+        # R5: local cache stage is removed after send; host state and stage are 0700
+        self.assertFalse((self.cache / "cinch/alpha/stage").exists())
+        self.assertEqual(file_mode(self.root / STATE_REL), 0o700)
+        self.assertEqual(file_mode(self.root / STATE_REL / "stage"), 0o700)
+
+        # removing owner rule resets staged and installed owner back to root:root
+        write_text(self.repo / "common/perms", "root root root 0600\n")
+        self.run_cinch(["-y", "push"])
+        www_st2 = os.lstat(self.root / "srv/www/index.html")
+        self.assertEqual((www_st2.st_uid, www_st2.st_gid), (0, 0))
+
+    def test_layers_groups_idempotency_and_conflicts(self):
+        """R2, R6: later layer wins, groups work, second push is a no-op."""
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["router"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                "\n"
+                "[host.router]\n"
+                'layers = ["common", "groups/openwrt", "missing/{host}", "hosts/{host}"]\n'
+            ),
+        )
+        write_text(self.repo / "common/overlay/etc/cfg", "common\n")
+        write_text(self.repo / "common/overlay/etc/only-common", "c\n")
+        write_text(self.repo / "groups/openwrt/overlay/etc/cfg", "group\n")
+        write_text(self.repo / "groups/openwrt/overlay/etc/grp", "g\n")
+        write_text(self.repo / "hosts/router/overlay/etc/cfg", "host\n")
+
+        first = self.run_cinch(["-y", "push"])
+        self.assertIn("etc/cfg", first.stdout)
+        self.assertEqual((self.root / "etc/cfg").read_text(), "host\n")
+        self.assertEqual((self.root / "etc/grp").read_text(), "g\n")
+        self.assertEqual((self.root / "etc/only-common").read_text(), "c\n")
+
+        # touch checkout mtime and verify second push reports and changes nothing
+        os.utime(self.repo / "hosts/router/overlay/etc/cfg", (1_500_000_000, 1_500_000_000))
+        second = self.run_cinch(["-y", "push"])
+        self.assertEqual(second.stdout.strip(), "")
+        runs = self.run_cinch(["runs"]).stdout.strip().splitlines()
+        self.assertEqual(len(runs), 1)
+
+        # file vs dir conflict across layers must fail
+        write_text(self.repo / "common/overlay/etc/conflict", "file\n")
+        write_text(self.repo / "hosts/router/overlay/etc/conflict/sub", "dir\n")
+        bad = self.run_cinch(["-y", "push"], check=False)
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_symlinks_preserved(self):
+        """R3: symlinks are preserved and updated without dereferencing."""
+        link_src = self.repo / "common/overlay/etc/active"
+        link_src.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink("v1.conf", link_src)
+
+        self.run_cinch(["-y", "push"])
+        dst = self.root / "etc/active"
+        self.assertTrue(dst.is_symlink())
+        self.assertEqual(os.readlink(dst), "v1.conf")
+
+        link_src.unlink()
+        os.symlink("v2.conf", link_src)
+        self.run_cinch(["-y", "push"])
+        self.assertEqual(os.readlink(dst), "v2.conf")
+
+    def test_hooks_trigger_env_and_failure(self):
+        """R12, R13: hooks run once on change with clean env; failures skip rest."""
+        log = self.tmp / "hook.log"
+        write_text(self.repo / "common/overlay/etc/nftables.conf", "v1\n")
+        write_text(self.repo / "common/overlay/etc/wireguard/sub/wg0.conf", "w1\n")
+        write_text(
+            self.repo / "common/toolbox/record-hook",
+            (
+                "#!/bin/sh\n"
+                "read -r _unused || true\n"
+                f"printf 'NAME=%s DRY=%s ROOT=%s HOST=%s PASS=%s LEAK=%s PWD=%s STAGE=%s CHANGED=%s\\n' "
+                "\"$1\" \"$CINCH_DRYRUN\" \"$ROOT\" \"$HOST\" \"${TEST_PASS:-}\" \"${SECRET_LEAK:-}\" "
+                "\"$(pwd)\" \"$STAGE\" \"$(printf '%s' \"$CHANGED\" | tr '\\n' ',')\" "
+                f">> '{log}'\n"
+            ),
+            mode=0o755,
+        )
+        # duplicate hook line across layers should only run once
+        write_text(
+            self.repo / "common/hooks",
+            (
+                "etc/nftables.conf record-hook nft\n"
+                "etc/wireguard/*   record-hook wg\n"
+            ),
+        )
+        write_text(
+            self.repo / "hosts/alpha/hooks",
+            "etc/nftables.conf record-hook nft\n",
+        )
+
+        self.run_cinch(
+            ["-y", "push"],
+            extra_env={"TEST_PASS": "okval", "SECRET_LEAK": "nope"},
+        )
+        lines = log.read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("NAME=nft DRY=0", lines[0])
+        self.assertIn(f"ROOT={self.root} HOST=alpha", lines[0])
+        self.assertIn("PASS=okval LEAK= ", lines[0])
+        self.assertIn("CHANGED=etc/nftables.conf", lines[0])
+        expected_stage = str(self.root / STATE_REL / "stage")
+        self.assertIn(f"PWD={expected_stage} STAGE={expected_stage}", lines[0])
+        self.assertIn("NAME=wg", lines[1])
+        self.assertIn("etc/wireguard/sub/wg0.conf", lines[1])
+
+        # unchanged nftables.conf must not re-trigger its hook
+        log.unlink()
+        write_text(self.repo / "common/overlay/etc/wireguard/sub/wg0.conf", "w2\n")
+        self.run_cinch(["-y", "push"])
+        lines2 = log.read_text().splitlines()
+        self.assertEqual(len(lines2), 1)
+        self.assertIn("NAME=wg", lines2[0])
+
+        # failing hook stops run and lists later matching hooks as skipped
+        log.unlink()
+        write_text(self.repo / "common/overlay/etc/nftables.conf", "v2\n")
+        write_text(
+            self.repo / "common/hooks",
+            (
+                "etc/nftables.conf false\n"
+                "etc/nftables.conf record-hook after-fail\n"
+            ),
+        )
+        write_text(self.repo / "hosts/alpha/hooks", "")
+        fail = self.run_cinch(["-y", "push"], check=False)
+        self.assertNotEqual(fail.returncode, 0)
+        self.assertFalse(log.exists())
+        self.assertIn("skipped record-hook after-fail", fail.stdout)
+
+    def test_dry_run_preview_and_no_root_changes(self):
+        """R15, R16: -n and CINCH_DRYRUN=1 show diffs, run hooks with CINCH_DRYRUN=1, leave root untouched."""
+        log = self.tmp / "dry.log"
+        (self.root / "var/lib").mkdir(parents=True)
+        write_text(self.root / "etc/nftables.conf", "old-line\n", 0o644)
+        write_text(self.repo / "common/overlay/etc/nftables.conf", "new-line\n")
+        write_text(self.repo / "common/overlay/etc/new.conf", "fresh\n")
+        write_text(
+            self.repo / "common/toolbox/dry-hook",
+            f"#!/bin/sh\nprintf 'DRY=%s CHANGED=%s\\n' \"$CINCH_DRYRUN\" \"$CHANGED\" >> '{log}'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/nftables.conf dry-hook\n")
+
+        before = snapshot_tree(self.root, ignore_prefix=STATE_REL)
+        res_flag = self.run_cinch(["-n", "push"])
+        after_flag = snapshot_tree(self.root, ignore_prefix=STATE_REL)
+
+        self.assertEqual(before, after_flag)
+        self.assertIn("etc/nftables.conf", res_flag.stdout)
+        self.assertIn("-old-line", res_flag.stdout)
+        self.assertIn("+new-line", res_flag.stdout)
+        self.assertIn("+fresh", res_flag.stdout)
+        self.assertIn("would run dry-hook (etc/nftables.conf)", res_flag.stdout)
+        self.assertEqual(log.read_text().strip(), "DRY=1 CHANGED=etc/nftables.conf")
+
+        # CINCH_DRYRUN=1 env var matches -n
+        log.unlink()
+        res_env = self.run_cinch(["push"], extra_env={"CINCH_DRYRUN": "1"})
+        self.assertEqual(before, snapshot_tree(self.root, ignore_prefix=STATE_REL))
+        self.assertIn("would run dry-hook", res_env.stdout)
+        self.assertEqual(log.read_text().strip(), "DRY=1 CHANGED=etc/nftables.conf")
+
+    def test_rollback_and_runs(self):
+        """R11: rollback restores content/owner/mode, removes created paths, runs hooks."""
+        log = self.tmp / "rb.log"
+        (self.root / "etc").mkdir(mode=0o750)
+        os.chmod(self.root / "etc", 0o750)
+        existing = self.root / "etc/app.conf"
+        write_text(existing, "original\n", 0o640)
+        os.chown(existing, self.other.pw_uid, self.other.pw_gid)
+
+        write_text(self.repo / "common/overlay/etc/app.conf", "updated\n")
+        write_text(self.repo / "common/overlay/etc/newdir/sub/created.txt", "c\n")
+        write_text(
+            self.repo / "common/toolbox/rb-hook",
+            f"#!/bin/sh\nprintf '%s\\n' \"$CHANGED\" >> '{log}'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/app.conf rb-hook\n")
+
+        self.run_cinch(["-y", "push"])
+        self.assertEqual(existing.read_text(), "updated\n")
+        self.assertTrue((self.root / "etc/newdir/sub/created.txt").exists())
+
+        # push a second change so we have two runs
+        write_text(self.repo / "common/overlay/etc/app.conf", "third\n")
+        self.run_cinch(["-y", "push"])
+        runs_out = self.run_cinch(["runs"]).stdout.strip().splitlines()
+        self.assertEqual(len(runs_out), 2)
+        first_run_id = runs_out[0].split()[0]
+
+        # rollback latest (run 2) restores "updated"
+        log.unlink()
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual(existing.read_text(), "updated\n")
+        self.assertIn("etc/app.conf", log.read_text())
+
+        # rollback specific run 1 restores original content, owner, mode, and removes created paths
+        log.unlink()
+        self.run_cinch(["-y", "rollback", first_run_id])
+        self.assertEqual(existing.read_text(), "original\n")
+        st = os.lstat(existing)
+        self.assertEqual((st.st_uid, st.st_gid), (self.other.pw_uid, self.other.pw_gid))
+        self.assertEqual(file_mode(existing), 0o640)
+        self.assertEqual(file_mode(self.root / "etc"), 0o750)
+        self.assertFalse((self.root / "etc/newdir/sub/created.txt").exists())
+        self.assertFalse((self.root / "etc/newdir/sub").exists())
+        self.assertFalse((self.root / "etc/newdir").exists())
+        self.assertIn("etc/app.conf", log.read_text())
+
+    def test_stage_isolation_and_stage_command(self):
+        """R8: host stage holds nothing from other hosts' layers."""
+        write_text(self.repo / "common/overlay/etc/shared", "s\n")
+        write_text(self.repo / "hosts/alpha/overlay/etc/alpha-only", "a\n")
+        write_text(self.repo / "hosts/beta/overlay/etc/beta-only", "b\n")
+
+        out_dir = self.tmp / "staged-alpha"
+        self.run_cinch(["stage", "alpha", str(out_dir)])
+        self.assertEqual(file_mode(out_dir), 0o700)
+        self.assertTrue((out_dir / "files/etc/shared").exists())
+        self.assertTrue((out_dir / "files/etc/alpha-only").exists())
+        self.assertFalse((out_dir / "files/etc/beta-only").exists())
+        self.assertTrue((out_dir / "cinch-host").exists())
+        self.assertTrue((out_dir / "meta").exists())
+
+    def test_local_transport(self):
+        """R10: local host installs without ssh."""
+        local_host = socket.gethostname().split(".")[0]
+        write_text(self.repo / f"hosts/{local_host}/overlay/etc/local.conf", "loc\n")
+        self.run_cinch(
+            ["-y", "-H", local_host, "push"],
+            extra_env={"CINCH_SSH": "/nonexistent-ssh-binary"},
+        )
+        self.assertEqual((self.root / "etc/local.conf").read_text(), "loc\n")
+
+    def test_busybox_sh_installer(self):
+        """R9: host installer works under busybox sh as well as dash."""
+        busybox = shutil.which("busybox")
+        if not busybox:
+            self.skipTest("busybox not installed")
+        sh_dir = self.tmp / "bb-bin"
+        sh_dir.mkdir()
+        os.symlink(busybox, sh_dir / "sh")
+        bb_env = {"PATH": f"{sh_dir}:{os.environ['PATH']}"}
+
+        write_text(self.repo / "common/overlay/etc/bb.conf", "v1\n")
+        write_text(self.repo / "common/perms", "etc/bb.conf root root 0600\n")
+        write_text(
+            self.repo / "common/hooks",
+            "etc/bb.conf printf 'bb-hook:%s\\n' \"$CHANGED\"\n",
+        )
+
+        preview = self.run_cinch(["-n", "push"], extra_env=bb_env)
+        self.assertIn("would run", preview.stdout)
+        self.assertFalse((self.root / "etc/bb.conf").exists())
+
+        push = self.run_cinch(["-y", "push"], extra_env=bb_env)
+        self.assertIn("bb-hook:etc/bb.conf", push.stdout)
+        self.assertEqual(file_mode(self.root / "etc/bb.conf"), 0o600)
+
+        self.run_cinch(["-y", "rollback"], extra_env=bb_env)
+        self.assertFalse((self.root / "etc/bb.conf").exists())
+
+    def test_edge_cases_globs_readonly_dir_and_rollback_safety(self):
+        """test ? glob, readonly staged dirs across runs, dir mode rollback, and non-empty dir safety."""
+        (self.root / "root").mkdir(mode=0o755)
+        os.chmod(self.root / "root", 0o755)
+        write_text(self.repo / "common/overlay/etc/wg0.conf", "k0\n")
+        write_text(self.repo / "common/overlay/etc/wg10.conf", "k10\n")
+        write_text(self.repo / "common/overlay/etc/ro/f", "r\n")
+        write_text(self.repo / "common/overlay/root/s", "s\n")
+        write_text(self.repo / "common/overlay/etc/keepdir/managed", "m\n")
+        write_text(
+            self.repo / "common/perms",
+            (
+                "etc/wg?.conf root root 0600\n"
+                "etc/ro root root 0400\n"
+                "root root root 0600\n"
+            ),
+        )
+
+        self.run_cinch(["-y", "push"])
+        self.assertEqual(file_mode(self.root / "etc/wg0.conf"), 0o600)
+        self.assertEqual(file_mode(self.root / "etc/wg10.conf"), 0o644)
+        self.assertEqual(file_mode(self.root / "etc/ro"), 0o500)
+        self.assertEqual(file_mode(self.root / "etc/ro/f"), 0o400)
+        self.assertEqual(file_mode(self.root / "root"), 0o700)
+
+        # second push must cleanly remove previous 0500 stage dir in cache
+        self.run_cinch(["-y", "push"])
+
+        # add untracked file inside created dir; rollback must keep dir and untracked file
+        write_text(self.root / "etc/keepdir/untracked", "stay\n")
+        self.run_cinch(["-y", "rollback"])
+        self.assertFalse((self.root / "etc/keepdir/managed").exists())
+        self.assertEqual((self.root / "etc/keepdir/untracked").read_text(), "stay\n")
+        self.assertEqual(file_mode(self.root / "root"), 0o755)
+
+    def test_per_host_root_state_and_perms_inheritance(self):
+        """test [host.<name>].root, [host.<name>].state, CLI --root override, and field-wise perms `-`."""
+        oname = self.other.pw_name
+        ogrp = grp.getgrgid(self.other.pw_gid).gr_name
+        phone_root = self.tmp / "phone-root"
+        alpha_root = self.tmp / "alpha-root"
+        phone_root.mkdir()
+        alpha_root.mkdir()
+
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                "\n"
+                "[host.phone]\n"
+                f'root = "{phone_root}"\n'
+                'state = "var/cinch-phone"\n'
+                "\n"
+                "[host.alpha]\n"
+                f'root = "{alpha_root}"\n'
+            ),
+        )
+        write_text(self.repo / "common/overlay/etc/common.conf", "c\n")
+        write_text(self.repo / "hosts/phone/overlay/etc/phone.conf", "a\n")
+        write_text(self.repo / "hosts/alpha/overlay/srv/www/secret/tok", "s\n")
+        write_text(
+            self.repo / "common/perms",
+            (
+                f"srv/www {oname} {ogrp} -\n"
+                "srv/www/secret - - 0600\n"
+            ),
+        )
+
+        # multi-host push without --root uses per-host [host.<name>].root and state
+        self.run_cinch(["-y", "-H", "phone,alpha", "push"], use_root=False)
+        self.assertEqual((phone_root / "etc/phone.conf").read_text(), "a\n")
+        self.assertTrue((phone_root / "var/cinch-phone/stage/cinch-host").exists())
+        self.assertTrue((alpha_root / "var/lib/cinch/stage/cinch-host").exists())
+
+        # field-wise perms inheritance: secret keeps www owner/group and gets 0600
+        tok = alpha_root / "srv/www/secret/tok"
+        st = os.lstat(tok)
+        self.assertEqual((st.st_uid, st.st_gid), (self.other.pw_uid, self.other.pw_gid))
+        self.assertEqual(file_mode(tok), 0o600)
+        self.assertEqual(file_mode(alpha_root / "srv/www/secret"), 0o700)
+
+        # runs and rollback honor per-host [host.<name>].root and state
+        phone_runs = self.run_cinch(["-H", "phone", "runs"], use_root=False).stdout.strip().splitlines()
+        self.assertEqual(len(phone_runs), 1)
+        self.run_cinch(["-y", "-H", "phone", "rollback"], use_root=False)
+        self.assertFalse((phone_root / "etc/phone.conf").exists())
+
+        # CLI --root overrides [host.<name>].root
+        self.run_cinch(["-y", "-H", "phone", "push"], use_root=True)
+        self.assertEqual((self.root / "etc/phone.conf").read_text(), "a\n")
+
+    def test_keep_runs_pruning(self):
+        """test keep_runs prunes oldest runs after install and keep_runs = 0 disables pruning."""
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                "keep_runs = 2\n"
+            ),
+        )
+        for idx in range(1, 5):
+            write_text(self.repo / "common/overlay/etc/ver", f"v{idx}\n")
+            self.run_cinch(["-y", "push"])
+
+        runs = self.run_cinch(["runs"]).stdout.strip().splitlines()
+        self.assertEqual(len(runs), 2)
+        kept_ids = [line.split()[0] for line in runs]
+        on_disk = sorted(p.name for p in (self.root / STATE_REL / "runs").iterdir())
+        self.assertEqual(on_disk, kept_ids)
+
+        # keep_runs = 0 keeps all subsequent runs without pruning
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                "keep_runs = 0\n"
+            ),
+        )
+        write_text(self.repo / "common/overlay/etc/ver", "v5\n")
+        self.run_cinch(["-y", "push"])
+        runs2 = self.run_cinch(["runs"]).stdout.strip().splitlines()
+        self.assertEqual(len(runs2), 3)
+
+    def test_run_workflow_scripts_args_env_and_multihost(self):
+        """test cinch run with layer overrides, args, multi-host, dry run, and errors."""
+        (self.root / "var/lib").mkdir(parents=True)
+        write_text(self.root / "etc/existing.conf", "keep\n", 0o644)
+        write_text(self.repo / "common/overlay/etc/existing.conf", "unpushed\n")
+        write_text(
+            self.repo / "common/toolbox/helper",
+            "#!/bin/sh\nprintf 'helper-ok'\n",
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "common/toolbox/health",
+            (
+                "#!/bin/sh\n"
+                "printf 'LAYER=common HOST=%s DRY=%s ROOT=%s PASS=%s LEAK=%s "
+                "PWD=%s STAGE=%s H=%s ARGC=%s ARGS=%s\\n' "
+                "\"$HOST\" \"$CINCH_DRYRUN\" \"$ROOT\" \"${TEST_PASS:-}\" \"${SECRET_LEAK:-}\" "
+                "\"$(pwd)\" \"$STAGE\" \"$(helper)\" \"$#\" \"$*\"\n"
+            ),
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "hosts/beta/toolbox/health",
+            "#!/bin/sh\nprintf 'LAYER=beta HOST=%s DRY=%s ARGS=%s\\n' \"$HOST\" \"$CINCH_DRYRUN\" \"$*\"\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/toolbox/noexec", "echo nope\n", mode=0o644)
+
+        before = snapshot_tree(self.root, ignore_prefix=STATE_REL)
+        res = self.run_cinch(
+            ["run", "health", "--check", "-v", "two words"],
+            extra_env={"TEST_PASS": "ok", "SECRET_LEAK": "bad"},
+        )
+        # run sends preview stage only; $ROOT outside state is untouched
+        self.assertEqual(before, snapshot_tree(self.root, ignore_prefix=STATE_REL))
+        expected_stage = str(self.root / STATE_REL / "preview")
+        self.assertIn("LAYER=common HOST=alpha DRY=0", res.stdout)
+        self.assertIn(f"ROOT={self.root} PASS=ok LEAK= ", res.stdout)
+        self.assertIn(f"PWD={expected_stage} STAGE={expected_stage}", res.stdout)
+        self.assertIn("H=helper-ok ARGC=3 ARGS=--check -v two words", res.stdout)
+
+        # -n sets CINCH_DRYRUN=1 and -H runs each host's merged script
+        multi = self.run_cinch(["-n", "-H", "alpha,beta", "run", "health", "--fast"])
+        self.assertIn("LAYER=common HOST=alpha DRY=1", multi.stdout)
+        self.assertIn("LAYER=beta HOST=beta DRY=1 ARGS=--fast", multi.stdout)
+
+        # empty args work cleanly under busybox sh too
+        busybox = shutil.which("busybox")
+        if busybox:
+            sh_dir = self.tmp / "bb-run-bin"
+            sh_dir.mkdir()
+            os.symlink(busybox, sh_dir / "sh")
+            bb_env = {"PATH": f"{sh_dir}:{os.environ['PATH']}"}
+            bb_res = self.run_cinch(["-H", "beta", "run", "health"], extra_env=bb_env)
+            self.assertIn("LAYER=beta HOST=beta DRY=0 ARGS=", bb_res.stdout)
+
+        # missing, non-executable, and traversal script names must fail
+        for bad_name in ("nosuch", "noexec", "../cinch-host"):
+            bad = self.run_cinch(["run", bad_name], check=False)
+            self.assertNotEqual(bad.returncode, 0, f"expected failure for {bad_name}")
+
+    def test_rollback_dry_run_changes_nothing(self):
+        """bug 1: -n rollback and CINCH_DRYRUN=1 rollback preview without changing root."""
+        log = self.tmp / "rb-dry.log"
+        (self.root / "var/lib").mkdir(parents=True)
+        write_text(self.root / "etc/app.conf", "v1\n", 0o644)
+        write_text(self.repo / "common/overlay/etc/app.conf", "v2\n")
+        write_text(self.repo / "common/overlay/etc/new.conf", "created\n")
+        write_text(
+            self.repo / "common/toolbox/rb-dry-hook",
+            f"#!/bin/sh\nprintf 'DRY=%s CHANGED=%s\\n' \"$CINCH_DRYRUN\" \"$CHANGED\" >> '{log}'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/app.conf rb-dry-hook\n")
+
+        self.run_cinch(["-y", "push"])
+        log.unlink()
+        before = snapshot_tree(self.root, ignore_prefix=STATE_REL)
+
+        res_flag = self.run_cinch(["-n", "rollback"])
+        self.assertEqual(before, snapshot_tree(self.root, ignore_prefix=STATE_REL))
+        self.assertIn("would roll back", res_flag.stdout)
+        self.assertIn("etc/app.conf", res_flag.stdout)
+        self.assertIn("would remove etc/new.conf", res_flag.stdout)
+        self.assertEqual(log.read_text().strip(), "DRY=1 CHANGED=etc/app.conf")
+
+        log.unlink()
+        res_env = self.run_cinch(["rollback"], extra_env={"CINCH_DRYRUN": "1"})
+        self.assertEqual(before, snapshot_tree(self.root, ignore_prefix=STATE_REL))
+        self.assertIn("would roll back", res_env.stdout)
+        self.assertEqual(log.read_text().strip(), "DRY=1 CHANGED=etc/app.conf")
+
+        # real rollback afterwards still restores cleanly
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v1\n")
+        self.assertFalse((self.root / "etc/new.conf").exists())
+
+    def test_rollback_same_second_same_length_file(self):
+        """bug 2: rollback restores file even when size and mtime match backup."""
+        target = self.root / "etc/same.conf"
+        write_text(target, "aaaa\n", 0o644)
+        write_text(self.repo / "common/overlay/etc/same.conf", "bbbb\n")
+
+        self.run_cinch(["-y", "push"])
+        self.assertEqual(target.read_text(), "bbbb\n")
+
+        # force identical mtime between installed file and backup to deterministically hit the bug
+        runs_dir = self.root / STATE_REL / "runs"
+        run_dir = next(runs_dir.iterdir())
+        bak_file = run_dir / "backup/etc/same.conf"
+        bak_st = os.lstat(bak_file)
+        os.utime(target, ns=(bak_st.st_atime_ns, bak_st.st_mtime_ns))
+
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual(target.read_text(), "aaaa\n")
+
+    def test_stage_refuses_non_stage_existing_dir(self):
+        """bug 3: cinch stage refuses an existing non-empty dir without a stage marker."""
+        victim = self.tmp / "victim"
+        victim.mkdir(mode=0o755)
+        os.chmod(victim, 0o755)
+        sentinel = victim / "sentinel.txt"
+        write_text(sentinel, "keep me\n", 0o644)
+
+        write_text(self.repo / "common/overlay/etc/a.conf", "a\n")
+        res = self.run_cinch(["stage", "alpha", str(victim)], check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(sentinel.read_text(), "keep me\n")
+        self.assertEqual(file_mode(victim), 0o755)
+
+        # empty directory and previously staged directory both succeed
+        empty_dir = self.tmp / "empty-stage"
+        empty_dir.mkdir()
+        self.run_cinch(["stage", "alpha", str(empty_dir)])
+        self.assertTrue((empty_dir / "files/etc/a.conf").exists())
+        self.run_cinch(["stage", "alpha", str(empty_dir)])
+        self.assertTrue((empty_dir / "files/etc/a.conf").exists())
+
+    def test_rollback_marker_and_runs_status(self):
+        """rollback marks undone runs, skips them on repeat, and shows status in runs."""
+        write_text(self.root / "etc/f", "v0\n", 0o644)
+        write_text(self.repo / "common/overlay/etc/f", "v1\n")
+        self.run_cinch(["-y", "push"])
+        write_text(self.repo / "common/overlay/etc/f", "v2\n")
+        self.run_cinch(["-y", "push"])
+
+        runs = self.run_cinch(["runs"]).stdout.strip().splitlines()
+        run1, run2 = runs[0].split()[0], runs[1].split()[0]
+
+        # dry-run rollback must not mark run2 rolled back
+        self.run_cinch(["-n", "rollback"])
+        self.assertNotIn("rolled-back", self.run_cinch(["runs"]).stdout)
+
+        # first rollback undoes run2; explicit repeat of run2 is rejected
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual((self.root / "etc/f").read_text(), "v1\n")
+        runs_after = self.run_cinch(["runs"]).stdout.strip().splitlines()
+        self.assertNotIn("rolled-back", runs_after[0])
+        self.assertIn("rolled-back", runs_after[1])
+        again = self.run_cinch(["-y", "rollback", run2], check=False)
+        self.assertNotEqual(again.returncode, 0)
+
+        # second no-arg rollback skips run2 and undoes run1
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual((self.root / "etc/f").read_text(), "v0\n")
+        self.assertIn(run1, self.run_cinch(["runs"]).stdout)
+
+        # third rollback fails because all runs are rolled back
+        none_left = self.run_cinch(["-y", "rollback"], check=False)
+        self.assertNotEqual(none_left.returncode, 0)
+
+    def test_rollback_uses_snapshotted_hooks(self):
+        """rollback uses hooks and scripts snapshotted with the run, not a newer stage."""
+        log = self.tmp / "snap-hook.log"
+        write_text(self.root / "etc/app.conf", "v0\n", 0o644)
+        write_text(self.repo / "common/overlay/etc/app.conf", "v1\n")
+        write_text(
+            self.repo / "common/toolbox/snap-hook",
+            f"#!/bin/sh\nprintf 'HOOK=v1\\n' >> '{log}'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/app.conf snap-hook\n")
+        self.run_cinch(["-y", "push"])
+
+        # overwrite host stage via -n push with a newer hook version
+        log.unlink()
+        write_text(self.repo / "common/overlay/etc/app.conf", "v2\n")
+        write_text(
+            self.repo / "common/toolbox/snap-hook",
+            f"#!/bin/sh\nprintf 'HOOK=v2\\n' >> '{log}'\n",
+            mode=0o755,
+        )
+        self.run_cinch(["-n", "push"])
+
+        log.unlink()
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual(log.read_text().strip(), "HOOK=v1")
+
+    def test_host_lock_and_cache_cleanup(self):
+        """host lock blocks concurrent runs without removing foreign lock; cache is cleaned."""
+        write_text(self.repo / "common/overlay/etc/a", "a\n")
+        write_text(
+            self.repo / "common/toolbox/ping",
+            "#!/bin/sh\nprintf 'pong\\n'\n",
+            mode=0o755,
+        )
+        lock_dir = self.root / STATE_REL / "lock"
+        lock_dir.mkdir(parents=True)
+
+        blocked = self.run_cinch(["-y", "push"], check=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("locked", blocked.stderr)
+        self.assertTrue(lock_dir.exists())
+        # cache stage must be cleaned even when host execution fails
+        self.assertFalse((self.cache / "cinch/alpha/stage").exists())
+
+        lock_dir.rmdir()
+        self.run_cinch(["-y", "push"])
+        self.assertFalse(lock_dir.exists())
+        self.assertFalse((self.cache / "cinch/alpha/stage").exists())
+
+        self.run_cinch(["run", "ping"])
+        self.assertFalse(lock_dir.exists())
+        self.assertFalse((self.cache / "cinch/alpha/stage").exists())
+
+    def test_preview_skips_private_file_diffs(self):
+        """preview and rollback-preview skip diff -u for non-world-readable files."""
+        (self.root / "var/lib").mkdir(parents=True)
+        write_text(self.root / "etc/wireguard/wg0.conf", "OLD_PRIVATE_KEY\n", 0o600)
+        write_text(self.root / "etc/public.conf", "old-public\n", 0o644)
+        write_text(self.repo / "common/overlay/etc/wireguard/wg0.conf", "NEW_PRIVATE_KEY\n")
+        write_text(self.repo / "common/overlay/etc/public.conf", "new-public\n")
+        write_text(self.repo / "common/perms", "etc/wireguard root root 0600\n")
+
+        prev = self.run_cinch(["-n", "push"])
+        self.assertIn("etc/wireguard/wg0.conf", prev.stdout)
+        self.assertIn("diff skipped for private file etc/wireguard/wg0.conf", prev.stdout)
+        self.assertNotIn("OLD_PRIVATE_KEY", prev.stdout)
+        self.assertNotIn("NEW_PRIVATE_KEY", prev.stdout)
+        self.assertIn("-old-public", prev.stdout)
+        self.assertIn("+new-public", prev.stdout)
+
+        self.run_cinch(["-y", "push"])
+        rb_prev = self.run_cinch(["-n", "rollback"])
+        self.assertNotIn("OLD_PRIVATE_KEY", rb_prev.stdout)
+        self.assertNotIn("NEW_PRIVATE_KEY", rb_prev.stdout)
+        self.assertIn("diff skipped for private file etc/wireguard/wg0.conf", rb_prev.stdout)
+        self.assertIn("+old-public", rb_prev.stdout)
+
+    def test_cli_flag_parsing(self):
+        """clap parses --flag=value, attached -C, flags after subcommands, --version, and subcommand --help."""
+        write_text(self.repo / "common/overlay/etc/hello", "hi\n")
+        write_text(
+            self.repo / "common/toolbox/echo-args",
+            "#!/bin/sh\nprintf 'HOST=%s DRY=%s ARGS=%s\\n' \"$HOST\" \"$CINCH_DRYRUN\" \"$*\"\n",
+            mode=0o755,
+        )
+
+        # --version and subcommand --help
+        ver = subprocess.run(
+            [str(BIN_PATH), "--version"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        self.assertIn("cinch", ver.stdout)
+
+        sub_help = subprocess.run(
+            [str(BIN_PATH), "push", "--help"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(sub_help.returncode, 0, sub_help.stderr)
+        self.assertIn("push", sub_help.stdout.lower())
+
+        # --flag=value and attached -C<repo> with -n after subcommand
+        env = os.environ.copy()
+        env["CINCH_SSH"] = str(self.ssh_stub)
+        env["XDG_CACHE_HOME"] = str(self.cache)
+        prev = subprocess.run(
+            [str(BIN_PATH), f"-C{self.repo}", f"--root={self.root}", "push", "-n", "-Halpha"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(prev.returncode, 0, prev.stderr)
+        self.assertIn("etc/hello", prev.stdout)
+        self.assertFalse((self.root / "etc/hello").exists())
+
+        # -n and -H after `run` before tool name work for single and multi-host
+        single = self.run_cinch(["run", "-n", "-H", "alpha", "echo-args", "--flag", "-v"])
+        self.assertIn("HOST=alpha DRY=1 ARGS=--flag -v", single.stdout)
+
+        # -n after the script name belongs to the script, not cinch's global --dry-run
+        script_flag = self.run_cinch(["run", "echo-args", "-n"])
+        self.assertIn("HOST=alpha DRY=0 ARGS=-n", script_flag.stdout)
+
+        multi = self.run_cinch(["run", "-n", "--hosts=alpha,beta", "echo-args", "--fast", "-n"])
+        self.assertIn("HOST=alpha DRY=1 ARGS=--fast -n", multi.stdout)
+        self.assertIn("HOST=beta DRY=1 ARGS=--fast -n", multi.stdout)
+
+    def test_depends_merged_into_stage_for_tools(self):
+        """layer depends/ files merge into $STAGE/depends/ for tools like provision."""
+        write_text(self.repo / "common/depends/base", "rsync\n# comment\nvim\n")
+        write_text(self.repo / "hosts/alpha/depends/boot", "dropbear-initramfs\n")
+        write_text(
+            self.repo / "common/toolbox/show-depends",
+            "#!/bin/sh\nset -eu\ncat \"$STAGE\"/depends/* | grep -v '^#' | sort\n",
+            mode=0o755,
+        )
+
+        res = self.run_cinch(["run", "show-depends"])
+        self.assertEqual(res.stdout.splitlines(), ["dropbear-initramfs", "rsync", "vim"])
+
+    def test_offline_cinch_host_and_preview_stage_isolation(self):
+        """cinch-host redeploys/rolls back/runs tools offline; -n push and run do not clobber stage/."""
+        log = self.tmp / "offline.log"
+        write_text(self.repo / "common/overlay/etc/app.conf", "v1\n")
+        write_text(
+            self.repo / "common/toolbox/ping",
+            f"#!/bin/sh\nprintf 'PING DRY=%s ARGS=%s\\n' \"$CINCH_DRYRUN\" \"$*\" >> '{log}'\n",
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "common/toolbox/on-change",
+            f"#!/bin/sh\nprintf 'HOOK DRY=%s CHANGED=%s\\n' \"$CINCH_DRYRUN\" \"$CHANGED\" >> '{log}'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/app.conf on-change\n")
+
+        self.run_cinch(["-y", "push"])
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v1\n")
+
+        # unpushed edit previewed via -n push and `cinch run` must not touch stage/
+        write_text(self.repo / "common/overlay/etc/app.conf", "unpushed-v2\n")
+        self.run_cinch(["-n", "push"])
+        self.run_cinch(["run", "ping", "from-control"])
+
+        # simulate local drift on the host, then invoke cached cinch-host offline with zero extra args
+        write_text(self.root / "etc/app.conf", "hand-edited\n", 0o644)
+        host_bin = self.root / STATE_REL / "stage/cinch-host"
+        log.unlink()
+
+        dry = subprocess.run(
+            [str(host_bin), "-n", "push"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("-hand-edited", dry.stdout)
+        self.assertIn("+v1", dry.stdout)
+        self.assertNotIn("unpushed-v2", dry.stdout)
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "hand-edited\n")
+        self.assertEqual(log.read_text().strip(), "HOOK DRY=1 CHANGED=etc/app.conf")
+
+        log.unlink()
+        reapply = subprocess.run(
+            [str(host_bin), "-y", "push"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(reapply.returncode, 0, reapply.stderr)
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v1\n")
+        self.assertEqual(log.read_text().strip(), "HOOK DRY=0 CHANGED=etc/app.conf")
+
+        # offline runs, run <tool>, and rollback all work with zero extra args
+        runs = subprocess.run(
+            [str(host_bin), "runs"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(runs.returncode, 0, runs.stderr)
+        self.assertEqual(len(runs.stdout.strip().splitlines()), 2)
+
+        log.unlink()
+        tool = subprocess.run(
+            [str(host_bin), "-n", "run", "ping", "--local"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(tool.returncode, 0, tool.stderr)
+        self.assertEqual(log.read_text().strip(), "PING DRY=1 ARGS=--local")
+
+        rb = subprocess.run(
+            [str(host_bin), "-y", "rollback"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(rb.returncode, 0, rb.stderr)
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "hand-edited\n")
+
+    def test_interactive_prompts_and_batch_mode(self):
+        """push, rollback, and run prompt by default; -y and CINCH_BATCH=1 skip prompts."""
+        log = self.tmp / "prompt.log"
+        write_text(self.root / "etc/app.conf", "v0\n", 0o644)
+        write_text(self.repo / "common/overlay/etc/app.conf", "v1\n")
+        write_text(
+            self.repo / "common/toolbox/on-change",
+            (
+                "#!/bin/sh\n"
+                f"printf 'HOOK DRY=%s BATCH=%s\\n' \"$CINCH_DRYRUN\" \"$CINCH_BATCH\" >> '{log}'\n"
+            ),
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "common/toolbox/mutator",
+            (
+                "#!/bin/sh\n"
+                "set -eu\n"
+                f"printf 'TOOL DRY=%s BATCH=%s ARGS=%s\\n' \"$CINCH_DRYRUN\" \"$CINCH_BATCH\" \"$*\" >> '{log}'\n"
+                "if [ \"${CINCH_BATCH:-0}\" != 1 ]; then\n"
+                "    printf 'proceed? [y/N] ' >&2\n"
+                "    IFS= read -r ans || exit 1\n"
+                "    case \"$ans\" in y|Y) ;; *) exit 1 ;; esac\n"
+                "fi\n"
+                "printf 'applied\\n'\n"
+            ),
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/app.conf on-change\n")
+
+        # establish an initial cached stage with v1 using -y
+        self.run_cinch(["-y", "push"])
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v1\n")
+        self.assertEqual(log.read_text().strip(), "HOOK DRY=0 BATCH=1")
+
+        # no-op push without -y must not prompt, exits 0 on EOF, and refreshes stage/ (dropping stale dirs)
+        stale_tools = self.root / STATE_REL / "stage/tools"
+        stale_tools.mkdir(parents=True)
+        write_text(stale_tools / "old", "stale\n")
+        noop = self.run_cinch(["push"], stdin_text="")
+        self.assertEqual(noop.stdout.strip(), "")
+        self.assertFalse(stale_tools.exists())
+        self.assertTrue((self.root / STATE_REL / "stage/toolbox/mutator").exists())
+
+        # edit to v2: push without -y previews and aborts on 'n' or EOF without touching root or stage/
+        log.unlink()
+        write_text(self.repo / "common/overlay/etc/app.conf", "v2\n")
+        declined = self.run_cinch(["push"], stdin_text="n\n", check=False)
+        self.assertNotEqual(declined.returncode, 0)
+        self.assertIn("-v1", declined.stdout)
+        self.assertIn("+v2", declined.stdout)
+        self.assertIn("apply changes? [Y/n]", declined.stderr)
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v1\n")
+        self.assertEqual(
+            (self.root / STATE_REL / "stage/files/etc/app.conf").read_text(), "v1\n"
+        )
+        self.assertEqual(log.read_text().strip(), "HOOK DRY=1 BATCH=0")
+
+        eof_push = self.run_cinch(["push"], stdin_text="", check=False)
+        self.assertNotEqual(eof_push.returncode, 0)
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v1\n")
+
+        # pressing enter defaults to yes, promotes stage/, applies v2, and runs hooks with CINCH_BATCH=1
+        log.unlink()
+        accepted = self.run_cinch(["push"], stdin_text="\n")
+        self.assertIn("+v2", accepted.stdout)
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v2\n")
+        self.assertEqual(
+            (self.root / STATE_REL / "stage/files/etc/app.conf").read_text(), "v2\n"
+        )
+        self.assertEqual(
+            log.read_text().splitlines(),
+            ["HOOK DRY=1 BATCH=0", "HOOK DRY=0 BATCH=1"],
+        )
+
+        # rollback without -y prompts; 'n' aborts without changing root or marking rolled_back
+        log.unlink()
+        rb_no = self.run_cinch(["rollback"], stdin_text="n\n", check=False)
+        self.assertNotEqual(rb_no.returncode, 0)
+        self.assertIn("roll back", rb_no.stderr)
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v2\n")
+        self.assertNotIn("rolled-back", self.run_cinch(["runs"]).stdout)
+
+        # rollback answering 'y' restores v1 and runs hooks with CINCH_BATCH=1
+        log.unlink()
+        self.run_cinch(["rollback"], stdin_text="y\n")
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v1\n")
+        self.assertEqual(
+            log.read_text().splitlines(),
+            ["HOOK DRY=1 BATCH=0", "HOOK DRY=0 BATCH=1"],
+        )
+
+        # CINCH_BATCH=1 env var matches -y for push and rollback
+        write_text(self.repo / "common/overlay/etc/app.conf", "v3\n")
+        self.run_cinch(["push"], extra_env={"CINCH_BATCH": "1"})
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v3\n")
+        self.run_cinch(["rollback"], extra_env={"CINCH_BATCH": "1"})
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v1\n")
+
+        # cinch run passes CINCH_BATCH=0 by default, CINCH_BATCH=1 with -y or env;
+        # -y after tool name belongs to the tool, not cinch
+        log.unlink()
+        run_no = self.run_cinch(["run", "mutator"], stdin_text="n\n", check=False)
+        self.assertNotEqual(run_no.returncode, 0)
+        run_yes = self.run_cinch(["run", "mutator"], stdin_text="y\n")
+        self.assertIn("applied", run_yes.stdout)
+        run_batch = self.run_cinch(["run", "-y", "mutator", "--opt"])
+        self.assertIn("applied", run_batch.stdout)
+        run_tool_flag = self.run_cinch(["run", "mutator", "-y"], stdin_text="y\n")
+        self.assertIn("applied", run_tool_flag.stdout)
+        self.assertEqual(
+            log.read_text().splitlines(),
+            [
+                "TOOL DRY=0 BATCH=0 ARGS=",
+                "TOOL DRY=0 BATCH=0 ARGS=",
+                "TOOL DRY=0 BATCH=1 ARGS=--opt",
+                "TOOL DRY=0 BATCH=0 ARGS=-y",
+            ],
+        )
+
+        # offline cinch-host prompts without -y and runs non-interactively with -y
+        write_text(self.root / "etc/app.conf", "drift\n", 0o644)
+        host_bin = self.root / STATE_REL / "stage/cinch-host"
+        off_no = subprocess.run(
+            [str(host_bin), "push"], input="n\n", capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(off_no.returncode, 0)
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "drift\n")
+        off_yes = subprocess.run(
+            [str(host_bin), "-y", "push"], input="", capture_output=True, text=True, check=False
+        )
+        self.assertEqual(off_yes.returncode, 0, off_yes.stderr)
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v3\n")
+
+    def test_default_hosts_and_hosts_flag(self):
+        """hosts = [...] in cinch.toml sets default targets; -H/--hosts limits to a subset; error if neither."""
+        alpha_root = self.tmp / "alpha-root"
+        beta_root = self.tmp / "beta-root"
+        gamma_root = self.tmp / "gamma-root"
+        alpha_root.mkdir()
+        beta_root.mkdir()
+        gamma_root.mkdir()
+
+        write_text(self.repo / "common/overlay/etc/shared", "ok\n")
+        write_text(self.repo / "hosts/alpha/overlay/etc/id", "alpha\n")
+        write_text(self.repo / "hosts/beta/overlay/etc/id", "beta\n")
+        write_text(self.repo / "hosts/gamma/overlay/etc/id", "gamma\n")
+        write_text(
+            self.repo / "common/toolbox/whoami-host",
+            "#!/bin/sh\nprintf 'HOST=%s ARGS=%s\\n' \"$HOST\" \"$*\"\n",
+            mode=0o755,
+        )
+
+        # omitting hosts = [...] and --hosts fails clearly
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                f'[host.alpha]\nroot = "{alpha_root}"\n'
+                f'[host.beta]\nroot = "{beta_root}"\n'
+                f'[host.gamma]\nroot = "{gamma_root}"\n'
+            ),
+        )
+        missing = self.run_cinch(["-y", "push"], use_root=False, check=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("no hosts configured", missing.stderr)
+
+        # explicit hosts = ["alpha", "beta"] makes push/run/runs/rollback default to alpha and beta (not gamma)
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha", "beta"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                f'[host.alpha]\nroot = "{alpha_root}"\n'
+                f'[host.beta]\nroot = "{beta_root}"\n'
+                f'[host.gamma]\nroot = "{gamma_root}"\n'
+            ),
+        )
+        self.run_cinch(["-y", "push"], use_root=False)
+        self.assertEqual((alpha_root / "etc/id").read_text(), "alpha\n")
+        self.assertEqual((beta_root / "etc/id").read_text(), "beta\n")
+        self.assertFalse((gamma_root / "etc/id").exists())
+
+        # default run executes across configured hosts without specifying --hosts
+        all_run = self.run_cinch(["run", "whoami-host", "--flag", "-H", "passthrough"], use_root=False)
+        self.assertEqual(
+            all_run.stdout.splitlines(),
+            [
+                "HOST=alpha ARGS=--flag -H passthrough",
+                "HOST=beta ARGS=--flag -H passthrough",
+            ],
+        )
+
+        # --hosts and -H limit to a subset (comma-separated or repeated), and can target non-default gamma
+        sub_run = self.run_cinch(["-H", "beta,gamma", "run", "whoami-host", "hi"], use_root=False)
+        self.assertEqual(
+            sub_run.stdout.splitlines(),
+            ["HOST=beta ARGS=hi", "HOST=gamma ARGS=hi"],
+        )
+        rep_run = self.run_cinch(
+            ["run", "--hosts", "alpha", "--hosts", "gamma", "whoami-host"], use_root=False
+        )
+        self.assertEqual(
+            rep_run.stdout.splitlines(),
+            ["HOST=alpha ARGS=", "HOST=gamma ARGS="],
+        )
+
+        # multi-host runs prefixes each host; rollback defaults to all configured hosts
+        runs_all = self.run_cinch(["runs"], use_root=False).stdout.splitlines()
+        self.assertEqual(len(runs_all), 2)
+        self.assertTrue(runs_all[0].startswith("alpha: "))
+        self.assertTrue(runs_all[1].startswith("beta: "))
+
+        # rollback with a specific run id rejects multiple hosts
+        bad_rb = self.run_cinch(["-y", "rollback", "20260101T000000Z"], use_root=False, check=False)
+        self.assertNotEqual(bad_rb.returncode, 0)
+
+        # rollback without run id rolls back all configured hosts
+        rb_all = self.run_cinch(["-y", "rollback"], use_root=False)
+        self.assertFalse((alpha_root / "etc/id").exists())
+        self.assertFalse((beta_root / "etc/id").exists())
+        self.assertIn("cinch: alpha: rolling back", rb_all.stderr)
+        self.assertIn("cinch: beta: rolling back", rb_all.stderr)
+        self.assertIn("cinch: alpha: staging", all_run.stderr)
+        self.assertIn("cinch: alpha: syncing", all_run.stderr)
+        self.assertIn("cinch: alpha: running whoami-host", all_run.stderr)
+        self.assertIn("cinch: beta: running whoami-host", all_run.stderr)
+
+    def test_default_operations(self):
+        """default and [host.<name>].default run configured operations per host when no subcommand is given."""
+        alpha_root = self.tmp / "alpha-root"
+        beta_root = self.tmp / "beta-root"
+        alpha_root.mkdir()
+        beta_root.mkdir()
+        log = self.tmp / "events.log"
+
+        write_text(self.repo / "common/overlay/etc/marker", "v1\n")
+        write_text(
+            self.repo / "common/toolbox/log-push",
+            (
+                "#!/bin/sh\n"
+                "set -eu\n"
+                f"printf '%s:push:DRY=%s:BATCH=%s\\n' \"$HOST\" \"$CINCH_DRYRUN\" \"$CINCH_BATCH\" >> '{log}'\n"
+            ),
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "common/hooks",
+            "etc/marker log-push\n",
+        )
+        write_text(
+            self.repo / "common/toolbox/update",
+            (
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "present=no\n"
+                "if [ -f \"$ROOT/etc/marker\" ]; then present=yes; fi\n"
+                f"printf '%s:update:DRY=%s:BATCH=%s:MARKER=%s:ARGC=%s:ARGS=%s\\n' "
+                f"\"$HOST\" \"$CINCH_DRYRUN\" \"$CINCH_BATCH\" \"$present\" \"$#\" \"$*\" >> '{log}'\n"
+                "if [ \"${1:-}\" = --fail-alpha ] && [ \"$HOST\" = alpha ]; then exit 1; fi\n"
+            ),
+            mode=0o755,
+        )
+
+        # without default in cinch.toml, bare cinch errors clearly
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha", "beta"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                f'[host.alpha]\nroot = "{alpha_root}"\n'
+                f'[host.beta]\nroot = "{beta_root}"\n'
+            ),
+        )
+        no_default = self.run_cinch([], use_root=False, check=False)
+        self.assertNotEqual(no_default.returncode, 0)
+        self.assertIn("default", no_default.stderr)
+
+        # default supports both command strings and argv arrays (preserving spaces in args)
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha", "beta"]\n'
+                'default = ["push", ["run", "update", "--msg", "two words"]]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                f'[host.alpha]\nroot = "{alpha_root}"\n'
+                f'[host.beta]\nroot = "{beta_root}"\n'
+            ),
+        )
+        self.run_cinch(["-n"], use_root=False)
+        self.assertFalse((alpha_root / "etc/marker").exists())
+        self.assertFalse((beta_root / "etc/marker").exists())
+        self.assertEqual(
+            log.read_text().splitlines(),
+            [
+                "alpha:push:DRY=1:BATCH=0",
+                "alpha:update:DRY=1:BATCH=0:MARKER=no:ARGC=2:ARGS=--msg two words",
+                "beta:push:DRY=1:BATCH=0",
+                "beta:update:DRY=1:BATCH=0:MARKER=no:ARGC=2:ARGS=--msg two words",
+            ],
+        )
+
+        # bare cinch -y runs push then update on alpha, then push then update on beta
+        log.unlink()
+        self.run_cinch(["-y"], use_root=False)
+        self.assertEqual((alpha_root / "etc/marker").read_text(), "v1\n")
+        self.assertEqual((beta_root / "etc/marker").read_text(), "v1\n")
+        self.assertEqual(
+            log.read_text().splitlines(),
+            [
+                "alpha:push:DRY=0:BATCH=1",
+                "alpha:update:DRY=0:BATCH=1:MARKER=yes:ARGC=2:ARGS=--msg two words",
+                "beta:push:DRY=0:BATCH=1",
+                "beta:update:DRY=0:BATCH=1:MARKER=yes:ARGC=2:ARGS=--msg two words",
+            ],
+        )
+
+        # interactive bare cinch: declining push on alpha stops before update and before beta
+        log.unlink()
+        write_text(self.repo / "common/overlay/etc/marker", "v2\n")
+        declined = self.run_cinch([], use_root=False, stdin_text="n\n", check=False)
+        self.assertNotEqual(declined.returncode, 0)
+        self.assertEqual((alpha_root / "etc/marker").read_text(), "v1\n")
+        self.assertEqual((beta_root / "etc/marker").read_text(), "v1\n")
+        self.assertEqual(log.read_text().splitlines(), ["alpha:push:DRY=1:BATCH=0"])
+
+        # [host.<name>].default overrides global default; -H limits hosts
+        log.unlink()
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha", "beta"]\n'
+                'default = ["push", "run update --all"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                f'[host.alpha]\nroot = "{alpha_root}"\n'
+                f'[host.beta]\nroot = "{beta_root}"\ndefault = ["push"]\n'
+            ),
+        )
+        self.run_cinch(["-y"], use_root=False)
+        self.assertEqual((alpha_root / "etc/marker").read_text(), "v2\n")
+        self.assertEqual((beta_root / "etc/marker").read_text(), "v2\n")
+        self.assertEqual(
+            log.read_text().splitlines(),
+            [
+                "alpha:push:DRY=0:BATCH=1",
+                "alpha:update:DRY=0:BATCH=1:MARKER=yes:ARGC=1:ARGS=--all",
+                "beta:push:DRY=0:BATCH=1",
+            ],
+        )
+
+        # -H with default runs only on the requested subset
+        log.unlink()
+        self.run_cinch(["-y", "-H", "alpha"], use_root=False)
+        self.assertEqual(
+            log.read_text().splitlines(),
+            ["alpha:update:DRY=0:BATCH=1:MARKER=yes:ARGC=1:ARGS=--all"],
+        )
+
+        # failing operation on alpha stops before beta
+        log.unlink()
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha", "beta"]\n'
+                'default = ["run update --fail-alpha"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                f'[host.alpha]\nroot = "{alpha_root}"\n'
+                f'[host.beta]\nroot = "{beta_root}"\n'
+            ),
+        )
+        failed = self.run_cinch(["-y"], use_root=False, check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(
+            log.read_text().splitlines(),
+            ["alpha:update:DRY=0:BATCH=1:MARKER=yes:ARGC=1:ARGS=--fail-alpha"],
+        )
+
+        # [host.<name>].default without global default works for that host, fails cleanly if another target lacks one
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha", "beta"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                f'[host.alpha]\nroot = "{alpha_root}"\n'
+                f'[host.beta]\nroot = "{beta_root}"\ndefault = ["runs"]\n'
+            ),
+        )
+        partial = self.run_cinch([], use_root=False, check=False)
+        self.assertNotEqual(partial.returncode, 0)
+        self.assertIn("alpha", partial.stderr)
+        only_beta = self.run_cinch(["-H", "beta"], use_root=False)
+        self.assertEqual(len(only_beta.stdout.splitlines()), 2)
+
+        # default supports rollback as well
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha", "beta"]\n'
+                'default = ["rollback"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                f'[host.alpha]\nroot = "{alpha_root}"\n'
+                f'[host.beta]\nroot = "{beta_root}"\n'
+            ),
+        )
+        self.run_cinch(["-y"], use_root=False)
+        self.assertEqual((alpha_root / "etc/marker").read_text(), "v1\n")
+        self.assertEqual((beta_root / "etc/marker").read_text(), "v1\n")
+
+    def test_toml_config_validation(self):
+        """invalid cinch.toml syntax, unknown fields, and bad default entries fail at config parse time."""
+        bad_configs = [
+            "not valid toml ===\n",
+            'unknown_key = "nope"\n',
+            '[host.alpha]\nunknown_key = "nope"\n',
+            'hosts = ["alpha"]\ndefault = []\n',
+            'hosts = ["alpha"]\ndefault = [""]\n',
+            'hosts = ["alpha"]\ndefault = [[]]\n',
+            'hosts = ["alpha"]\ndefault = ["bogus"]\n',
+            'hosts = ["alpha"]\ndefault = ["push extra"]\n',
+            'hosts = ["alpha"]\ndefault = ["run"]\n',
+            'hosts = ["alpha"]\ndefault = ["run ../escape"]\n',
+            'hosts = ["alpha"]\ndefault = [["run", "../escape"]]\n',
+            'hosts = ["alpha"]\ndefault = ["runs extra"]\n',
+            'hosts = ["alpha"]\ndefault = ["rollback r1 r2"]\n',
+            'hosts = ["alpha"]\ndefault = [["rollback", ""]]\n',
+            '[host."bad/host"]\ndefault = ["push"]\n',
+            'env = ["1INVALID"]\n',
+            'state = "../escape"\n',
+        ]
+        for body in bad_configs:
+            with self.subTest(body=body.strip()):
+                write_text(self.repo / "cinch.toml", body)
+                res = self.run_cinch(["-n", "runs"], check=False)
+                self.assertNotEqual(res.returncode, 0, f"expected failure for: {body}")
+
+
+if __name__ == "__main__":
+    unittest.main()

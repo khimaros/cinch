@@ -1,0 +1,10 @@
+[package]
+name = "cinch"
+version = "0.1.0"
+edition = "2021"
+description = "install per-host trees of plain files from a control machine"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }

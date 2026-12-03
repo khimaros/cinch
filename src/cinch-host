@@ -1,0 +1,694 @@
+#!/bin/sh
+# host-side runner embedded in cinch (POSIX sh + rsync only).
+# invoked by cinch over ssh/sudo or run directly offline from $STATE/stage/.
+set -eu
+umask 077
+
+ORIG_PATH=$PATH
+STAGE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+STATE_DIR=$(dirname -- "$STAGE")
+RUNS_DIR="$STATE_DIR/runs"
+
+HOST=""
+ROOT=""
+KEEP_RUNS="10"
+if [ -f "$STAGE/meta" ]; then
+    # shellcheck disable=SC1091
+    . "$STAGE/meta"
+fi
+
+if [ "${CINCH_DRYRUN:-0}" = "1" ]; then
+    DRYRUN=1
+else
+    DRYRUN=0
+fi
+
+if [ "${CINCH_BATCH:-0}" = "1" ]; then
+    BATCH=1
+else
+    BATCH=0
+fi
+
+usage() {
+    printf 'cinch: usage: cinch-host [-n] [-y] [--root dir] push|rollback [run]|runs|run <tool> [args...]\n' >&2
+    exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -n|--dry-run)
+            DRYRUN=1
+            shift
+            ;;
+        -y|--yes)
+            BATCH=1
+            shift
+            ;;
+        --root)
+            [ "$#" -ge 2 ] || usage
+            ROOT=$2
+            shift 2
+            ;;
+        --root=*)
+            ROOT=${1#--root=}
+            shift
+            ;;
+        -h|--help)
+            usage
+            ;;
+        -*)
+            printf 'cinch: unknown flag %s\n' "$1" >&2
+            usage
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+MODE=${1:-}
+[ -n "$MODE" ] || usage
+shift
+
+if [ "$MODE" = "push" ] || [ "$MODE" = "rollback" ]; then
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -n|--dry-run)
+                DRYRUN=1
+                shift
+                ;;
+            -y|--yes)
+                BATCH=1
+                shift
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+fi
+
+if [ -z "$ROOT" ] || [ -z "$HOST" ]; then
+    printf 'cinch: missing HOST or ROOT in %s/meta\n' "$STAGE" >&2
+    exit 2
+fi
+
+RUN_ARG=${1:-}
+
+while :; do
+    case "$ROOT" in
+        /) break ;;
+        */) ROOT=${ROOT%/} ;;
+        *) break ;;
+    esac
+done
+
+case "$ROOT" in
+    /) ROOT_PREFIX=""; ROOT_SLASH="/" ;;
+    *) ROOT_PREFIX=$ROOT; ROOT_SLASH="$ROOT/" ;;
+esac
+
+if [ "$(id -u)" -eq 0 ]; then
+    IS_ROOT=1
+else
+    IS_ROOT=0
+fi
+
+TMP_DIR=""
+LOCK_DIR="$STATE_DIR/lock"
+LOCK_HELD=0
+cleanup() {
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf "$TMP_DIR"
+    fi
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        rm -rf "$LOCK_DIR"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+acquire_lock() {
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf 'cinch: %s: host is locked (%s)\n' "$HOST" "$LOCK_DIR" >&2
+        exit 1
+    fi
+    LOCK_HELD=1
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+}
+
+init_tmp() {
+    TMP_DIR="$STATE_DIR/.tmp.$$"
+    mkdir -p "$TMP_DIR"
+}
+
+apply_owners() {
+    if [ "$IS_ROOT" -ne 1 ]; then
+        return 0
+    fi
+    chown -hR 0:0 "$STAGE/files"
+    [ -s "$STAGE/owners" ] || return 0
+
+    while IFS=' ' read -r owner group rel <&3; do
+        [ -n "$owner" ] || continue
+        if ! id -u "$owner" >/dev/null 2>&1; then
+            printf 'cinch: %s: warning: unknown user %s for %s, leaving root\n' \
+                "$HOST" "$owner" "$rel" >&2
+            continue
+        fi
+        if [ "$group" = "-" ]; then
+            if ! group=$(id -gn "$owner" 2>/dev/null); then
+                printf 'cinch: %s: warning: cannot resolve group for %s on %s, leaving root\n' \
+                    "$HOST" "$owner" "$rel" >&2
+                continue
+            fi
+        fi
+        if ! chown -h "$owner:$group" "$STAGE/files/$rel" 2>/dev/null; then
+            printf 'cinch: %s: warning: chown %s:%s failed for %s, leaving root\n' \
+                "$HOST" "$owner" "$group" "$rel" >&2
+        fi
+    done 3< "$STAGE/owners"
+}
+
+build_list() {
+    out_file=$1
+    (cd "$STAGE/files" && find .) | LC_ALL=C sort | while IFS= read -r p; do
+        [ "$p" = "." ] && continue
+        rel=${p#./}
+        full="$STAGE/files/$rel"
+        if [ ! -L "$full" ] && [ -d "$full" ]; then
+            if [ ! -d "$ROOT_PREFIX/$rel" ] || grep -Fxq -- "$rel" "$STAGE/dirs"; then
+                printf '%s\n' "$rel"
+            fi
+        else
+            printf '%s\n' "$rel"
+        fi
+    done > "$out_file"
+}
+
+run_rsync_sync() {
+    dry_flag=$1
+    list_file=$2
+    set -- -i --relative --no-implied-dirs --checksum --perms --links --devices
+    if [ -n "$dry_flag" ]; then
+        set -- -n "$@"
+    fi
+    if [ "$IS_ROOT" -eq 1 ]; then
+        set -- "$@" --owner --group
+    fi
+    rsync "$@" --files-from="$list_file" "$STAGE/files/" "$ROOT_SLASH"
+}
+
+run_rsync_backup() {
+    dry_flag=$1
+    list_file=$2
+    src_slash=$3
+    dst_slash=$4
+    set -- -dlptD --checksum --relative --no-implied-dirs
+    if [ -n "$dry_flag" ]; then
+        set -- -n -i "$@"
+    fi
+    if [ "$IS_ROOT" -eq 1 ]; then
+        set -- "$@" --owner --group
+    fi
+    rsync "$@" --files-from="$list_file" "$src_slash" "$dst_slash"
+}
+
+extract_rel() {
+    case "$1" in
+        ?L*) EXTRACTED_REL=${2%% -> *} ;;
+        ?d*) EXTRACTED_REL=${2%/} ;;
+        *)   EXTRACTED_REL=$2 ;;
+    esac
+}
+
+extract_changed_paths() {
+    changes_file=$1
+    out_file=$2
+    : > "$out_file"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        code=${line%% *}
+        rest=${line#* }
+        extract_rel "$code" "$rest"
+        printf '%s\n' "$EXTRACTED_REL" >> "$out_file"
+    done < "$changes_file"
+}
+
+is_world_readable() {
+    perms=$(ls -ld -- "$1")
+    case "$perms" in
+        ???????r*) return 0 ;;
+        *)         return 1 ;;
+    esac
+}
+
+print_file_diff() {
+    old_path=$1
+    new_path=$2
+    rel=$3
+    if [ ! -L "$new_path" ] && [ -f "$new_path" ]; then
+        if ! is_world_readable "$new_path"; then
+            printf 'cinch: %s: diff skipped for private file %s\n' "$HOST" "$rel"
+            return 0
+        fi
+        if [ ! -L "$old_path" ] && [ -f "$old_path" ]; then
+            if ! is_world_readable "$old_path"; then
+                printf 'cinch: %s: diff skipped for private file %s\n' "$HOST" "$rel"
+                return 0
+            fi
+            command -v diff >/dev/null 2>&1 || return 0
+            diff -u -- "$old_path" "$new_path" || true
+        else
+            command -v diff >/dev/null 2>&1 || return 0
+            diff -u -- /dev/null "$new_path" || true
+        fi
+    fi
+}
+
+print_preview_diffs() {
+    changes_file=$1
+    src_root=$2
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        printf 'cinch: %s: %s\n' "$HOST" "$line"
+        code=${line%% *}
+        rest=${line#* }
+        extract_rel "$code" "$rest"
+        rel=$EXTRACTED_REL
+        print_file_diff "$ROOT_PREFIX/$rel" "$src_root/$rel" "$rel"
+    done < "$changes_file"
+}
+
+confirm_action() {
+    prompt=$1
+    printf 'cinch: %s: %s [Y/n] ' "$HOST" "$prompt" >&2
+    ans=""
+    if ! IFS= read -r ans; then
+        printf '\n' >&2
+        return 1
+    fi
+    case "$ans" in
+        ''|y|Y|yes|YES|Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+promote_stage() {
+    target="$STATE_DIR/stage"
+    if [ "$STAGE" = "$target" ]; then
+        return 0
+    fi
+    if [ -d "$target" ] && [ "$IS_ROOT" -ne 1 ]; then
+        chmod -R u+w "$target" 2>/dev/null || true
+    fi
+    mkdir -p "$target"
+    chmod 0700 "$target"
+    if [ "$IS_ROOT" -eq 1 ]; then
+        rsync -a --checksum --delete "$STAGE/" "$target/"
+    else
+        rsync -rlpt --checksum --delete "$STAGE/" "$target/"
+    fi
+    STAGE=$target
+}
+
+exec_hook_cmd() {
+    cmd=$1
+    dryrun=$2
+    batch=$3
+    matched=$4
+    hook_base=$5
+    (
+        cd "$STAGE"
+        # shellcheck disable=SC2016
+        env -i \
+            PATH="$hook_base/toolbox:$ORIG_PATH" \
+            CINCH_DRYRUN="$dryrun" \
+            CINCH_BATCH="$batch" \
+            ROOT="$ROOT" \
+            HOST="$HOST" \
+            CHANGED="$matched" \
+            STAGE="$STAGE" \
+            sh -c '. "$1"; _c=$2; shift 2; eval "$_c"' _ "$hook_base/env" "$cmd" </dev/null
+    )
+}
+
+run_hooks() {
+    changes_file=$1
+    dryrun=$2
+    hook_base=${3:-$STAGE}
+    batch=${4:-$BATCH}
+    [ -s "$hook_base/hooks" ] || return 0
+    [ -s "$changes_file" ] || return 0
+
+    changed_paths="$TMP_DIR/changed_paths"
+    extract_changed_paths "$changes_file" "$changed_paths"
+
+    failed=0
+    fail_rc=0
+    tab=$(printf '\t')
+
+    while IFS= read -r hline <&3; do
+        [ -n "$hline" ] || continue
+        pattern=${hline%%[ "$tab"]*}
+        cmd=${hline#"$pattern"}
+        while :; do
+            case "$cmd" in
+                ' '*|"$tab"*) cmd=${cmd#?} ;;
+                *) break ;;
+            esac
+        done
+        [ -n "$cmd" ] || continue
+
+        matched=""
+        matched_csv=""
+        while IFS= read -r rel <&4; do
+            # shellcheck disable=SC2254
+            case "$rel" in
+                $pattern)
+                    if [ -z "$matched" ]; then
+                        matched=$rel
+                        matched_csv=$rel
+                    else
+                        matched="$matched
+$rel"
+                        matched_csv="$matched_csv, $rel"
+                    fi
+                    ;;
+            esac
+        done 4< "$changed_paths"
+
+        [ -n "$matched" ] || continue
+        if [ "$failed" -ne 0 ]; then
+            printf 'cinch: %s: skipped %s (%s)\n' "$HOST" "$cmd" "$matched_csv"
+            continue
+        fi
+        if [ "$dryrun" -eq 1 ]; then
+            printf 'cinch: %s: would run %s (%s)\n' "$HOST" "$cmd" "$matched_csv"
+        else
+            printf 'cinch: %s: running %s (%s)\n' "$HOST" "$cmd" "$matched_csv"
+        fi
+        rc=0
+        exec_hook_cmd "$cmd" "$dryrun" "$batch" "$matched" "$hook_base" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            failed=1
+            fail_rc=$rc
+        fi
+    done 3< "$hook_base/hooks"
+
+    return "$fail_rc"
+}
+
+alloc_run_dir() {
+    mkdir -p "$RUNS_DIR"
+    base=$(date -u +%Y%m%dT%H%M%SZ)
+    cand=$base
+    seq=1
+    while [ -e "$RUNS_DIR/$cand" ]; do
+        cand=$(printf '%s-%03d' "$base" "$seq")
+        seq=$((seq + 1))
+    done
+    RUN_DIR="$RUNS_DIR/$cand"
+    mkdir -p "$RUN_DIR" "$RUN_DIR/backup"
+}
+
+do_preview() {
+    acquire_lock
+    init_tmp
+    apply_owners
+    build_list "$TMP_DIR/list"
+    [ -s "$TMP_DIR/list" ] || return 0
+    run_rsync_sync -n "$TMP_DIR/list" > "$TMP_DIR/changes"
+    [ -s "$TMP_DIR/changes" ] || return 0
+    print_preview_diffs "$TMP_DIR/changes" "$STAGE/files"
+    run_hooks "$TMP_DIR/changes" 1 "$STAGE" "$BATCH"
+}
+
+prune_runs() {
+    keep=${1:-10}
+    case "$keep" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$keep" -gt 0 ] || return 0
+    [ -d "$RUNS_DIR" ] || return 0
+
+    idx=0
+    for entry in "$RUNS_DIR"/*; do
+        [ -f "$entry/changes" ] || continue
+        basename -- "$entry"
+    done | LC_ALL=C sort -r | while IFS= read -r id; do
+        idx=$((idx + 1))
+        if [ "$idx" -gt "$keep" ]; then
+            rm -rf -- "${RUNS_DIR:?}/${id:?}"
+        fi
+    done
+}
+
+do_install() {
+    acquire_lock
+    init_tmp
+    apply_owners
+    build_list "$TMP_DIR/list"
+    if [ ! -s "$TMP_DIR/list" ]; then
+        promote_stage
+        return 0
+    fi
+    run_rsync_sync -n "$TMP_DIR/list" > "$TMP_DIR/changes"
+    if [ ! -s "$TMP_DIR/changes" ]; then
+        promote_stage
+        return 0
+    fi
+
+    if [ "$BATCH" -ne 1 ]; then
+        print_preview_diffs "$TMP_DIR/changes" "$STAGE/files"
+        run_hooks "$TMP_DIR/changes" 1 "$STAGE" 0
+        if ! confirm_action "apply changes?"; then
+            printf 'cinch: %s: aborted\n' "$HOST" >&2
+            return 1
+        fi
+    fi
+
+    promote_stage
+
+    alloc_run_dir
+    cp "$TMP_DIR/changes" "$RUN_DIR/changes"
+    cp "$STAGE/hooks" "$RUN_DIR/hooks"
+    cp "$STAGE/env" "$RUN_DIR/env"
+    cp -Rp "$STAGE/toolbox" "$RUN_DIR/toolbox"
+    : > "$RUN_DIR/backed_up"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        code=${line%% *}
+        rest=${line#* }
+        extract_rel "$code" "$rest"
+        rel=$EXTRACTED_REL
+        if [ -e "$ROOT_PREFIX/$rel" ] || [ -L "$ROOT_PREFIX/$rel" ]; then
+            printf '%s\n' "$rel" >> "$RUN_DIR/backed_up"
+        fi
+    done < "$RUN_DIR/changes"
+
+    if [ -s "$RUN_DIR/backed_up" ]; then
+        run_rsync_backup "" "$RUN_DIR/backed_up" "$ROOT_SLASH" "$RUN_DIR/backup/"
+    fi
+    while IFS= read -r line; do
+        printf 'cinch: %s: %s\n' "$HOST" "$line"
+    done < "$RUN_DIR/changes"
+
+    run_rsync_sync "" "$TMP_DIR/list" >/dev/null
+    prune_runs "$KEEP_RUNS"
+    run_hooks "$RUN_DIR/changes" 0 "$RUN_DIR" 1
+}
+
+select_run_id() {
+    if [ -n "$RUN_ARG" ]; then
+        case "$RUN_ARG" in
+            */*|.|..)
+                printf 'cinch: %s: invalid run id %s\n' "$HOST" "$RUN_ARG" >&2
+                return 1
+                ;;
+        esac
+        if [ ! -f "$RUNS_DIR/$RUN_ARG/changes" ]; then
+            printf 'cinch: %s: unknown run %s\n' "$HOST" "$RUN_ARG" >&2
+            return 1
+        fi
+        if [ -f "$RUNS_DIR/$RUN_ARG/rolled_back" ]; then
+            printf 'cinch: %s: run %s already rolled back\n' "$HOST" "$RUN_ARG" >&2
+            return 1
+        fi
+        SELECTED_RUN=$RUN_ARG
+        return 0
+    fi
+    if [ ! -d "$RUNS_DIR" ]; then
+        printf 'cinch: %s: no runs to rollback\n' "$HOST" >&2
+        return 1
+    fi
+    latest=$(
+        for entry in "$RUNS_DIR"/*; do
+            [ -f "$entry/changes" ] || continue
+            [ ! -f "$entry/rolled_back" ] || continue
+            basename -- "$entry"
+        done | LC_ALL=C sort -r | while IFS= read -r id; do
+            printf '%s\n' "$id"
+            break
+        done
+    )
+    if [ -z "$latest" ]; then
+        printf 'cinch: %s: no runs to rollback\n' "$HOST" >&2
+        return 1
+    fi
+    SELECTED_RUN=$latest
+}
+
+preview_rollback() {
+    run_dir=$1
+    hook_base=$2
+    batch=$3
+    printf 'cinch: %s: would roll back %s\n' "$HOST" "$SELECTED_RUN"
+    if [ -s "$run_dir/backed_up" ]; then
+        run_rsync_backup -n "$run_dir/backed_up" "$run_dir/backup/" "$ROOT_SLASH" \
+            > "$TMP_DIR/restore_changes"
+        print_preview_diffs "$TMP_DIR/restore_changes" "$run_dir/backup"
+    fi
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if [ -e "$ROOT_PREFIX/$rel" ] || [ -L "$ROOT_PREFIX/$rel" ]; then
+            printf 'cinch: %s: would remove %s\n' "$HOST" "$rel"
+        fi
+    done < "$TMP_DIR/created_files"
+    LC_ALL=C sort -r "$TMP_DIR/created_dirs" | while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if [ -d "$ROOT_PREFIX/$rel" ]; then
+            printf 'cinch: %s: would remove %s/\n' "$HOST" "$rel"
+        fi
+    done
+    run_hooks "$run_dir/changes" 1 "$hook_base" "$batch"
+}
+
+do_rollback() {
+    dryrun=${1:-0}
+    acquire_lock
+    init_tmp
+    select_run_id
+    run_dir="$RUNS_DIR/$SELECTED_RUN"
+    if [ -f "$run_dir/hooks" ] && [ -d "$run_dir/toolbox" ] && [ -f "$run_dir/env" ]; then
+        hook_base=$run_dir
+    else
+        hook_base=$STAGE
+    fi
+
+    : > "$TMP_DIR/created_files"
+    : > "$TMP_DIR/created_dirs"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        code=${line%% *}
+        rest=${line#* }
+        case "$code" in
+            ??+++++++++)
+                extract_rel "$code" "$rest"
+                case "$code" in
+                    ?d*) printf '%s\n' "$EXTRACTED_REL" >> "$TMP_DIR/created_dirs" ;;
+                    *)   printf '%s\n' "$EXTRACTED_REL" >> "$TMP_DIR/created_files" ;;
+                esac
+                ;;
+        esac
+    done < "$run_dir/changes"
+
+    if [ "$dryrun" -eq 1 ]; then
+        preview_rollback "$run_dir" "$hook_base" "$BATCH"
+        return
+    fi
+
+    if [ "$BATCH" -ne 1 ]; then
+        preview_rollback "$run_dir" "$hook_base" 0
+        if ! confirm_action "roll back $SELECTED_RUN?"; then
+            printf 'cinch: %s: aborted\n' "$HOST" >&2
+            return 1
+        fi
+    fi
+
+    printf 'cinch: %s: rolling back %s\n' "$HOST" "$SELECTED_RUN"
+    if [ -s "$run_dir/backed_up" ]; then
+        run_rsync_backup "" "$run_dir/backed_up" "$run_dir/backup/" "$ROOT_SLASH"
+    fi
+
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        rm -f -- "$ROOT_PREFIX/$rel"
+    done < "$TMP_DIR/created_files"
+
+    LC_ALL=C sort -r "$TMP_DIR/created_dirs" | while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        rmdir -- "$ROOT_PREFIX/$rel" 2>/dev/null || true
+    done
+
+    date -u +%Y%m%dT%H%M%SZ > "$run_dir/rolled_back"
+    run_hooks "$run_dir/changes" 0 "$hook_base" 1
+}
+
+do_runs() {
+    [ -d "$RUNS_DIR" ] || return 0
+    for entry in "$RUNS_DIR"/*; do
+        [ -f "$entry/changes" ] || continue
+        id=$(basename -- "$entry")
+        count=$(wc -l < "$entry/changes")
+        count=$(printf '%s' "$count" | tr -d ' \t')
+        if [ -f "$entry/rolled_back" ]; then
+            printf '%s %s rolled-back\n' "$id" "$count"
+        else
+            printf '%s %s\n' "$id" "$count"
+        fi
+    done | LC_ALL=C sort
+}
+
+do_run() {
+    if [ "$#" -lt 1 ]; then
+        printf 'cinch: %s: missing tool for run\n' "$HOST" >&2
+        exit 2
+    fi
+    acquire_lock
+    tool=$1
+    shift
+
+    case "$tool" in
+        ''|*/*|.|..)
+            printf 'cinch: %s: invalid tool name %s\n' "$HOST" "$tool" >&2
+            return 1
+            ;;
+    esac
+
+    tool_path="$STAGE/toolbox/$tool"
+    if [ ! -f "$tool_path" ] || [ ! -x "$tool_path" ]; then
+        printf 'cinch: %s: unknown or non-executable tool %s\n' "$HOST" "$tool" >&2
+        return 1
+    fi
+
+    (
+        cd "$STAGE"
+        # shellcheck disable=SC2016
+        env -i \
+            PATH="$STAGE/toolbox:$ORIG_PATH" \
+            CINCH_DRYRUN="$DRYRUN" \
+            CINCH_BATCH="$BATCH" \
+            ROOT="$ROOT" \
+            HOST="$HOST" \
+            CHANGED="" \
+            STAGE="$STAGE" \
+            sh -c '. "$1"; _t=$2; shift 2; exec "$_t" "$@"' _ "$STAGE/env" "$tool_path" "$@"
+    )
+}
+
+case "$MODE" in
+    push)
+        if [ "$DRYRUN" -eq 1 ]; then
+            do_preview
+        else
+            do_install
+        fi
+        ;;
+    rollback) do_rollback "$DRYRUN" ;;
+    runs)     do_runs ;;
+    run)      do_run "$@" ;;
+    *)
+        printf 'cinch: unknown command %s\n' "$MODE" >&2
+        usage
+        ;;
+esac
