@@ -5,7 +5,7 @@ spirit of slack: stage, normalize, install with rsync. it adds what slack
 lacks for the operations repo: layers instead of roles, permissions as data,
 change-triggered hooks, push over ssh, an exact dry run and rollback.
 
-see REQUIREMENTS.md for the numbered requirements (R1..R18) referenced here.
+see REQUIREMENTS.md for the numbered requirements (R1..R21) referenced here.
 
 ## overview
 
@@ -14,19 +14,22 @@ control machine (rust)                     host (sh + rsync)
 ----------------------                     -----------------
 read cinch.toml
 merge layers -> stage/                     $ROOT/var/lib/cinch/  (0700)
-  files/   normalized modes                  stage/    <- real push (cached)
-  toolbox/ merged layer toolbox              preview/  <- -n push and run
-  depends/ merged layer depends              runs/<id>/changes
-  hooks    concatenated                      runs/<id>/backup/
+  files/   normalized modes                  stage/    <- last applied stage
+  toolbox/ merged layer toolbox              preview/  <- incoming push / run
+  depends/ merged layer depends              orig/     <- pre-cinch baselines
+  manifest managed file paths                runs/<id>/changes
+  diverted paths to divert                   runs/<id>/backup/
+  hooks    concatenated
   owners   non-root ownership
   dirs     dirs a perms rule covers
   env      passed-through variables
   meta     host, root, keep_runs
   cinch-host (embedded)
-rsync stage/ -> host  ------------------>  stage/cinch-host push|rollback|runs|run
+rsync stage/ -> host  ------------------>  preview/cinch-host push|run
+                                           stage/cinch-host push|rollback|runs
                                              chown from owners
-                                             rsync -n -i  -> changed paths
-                                             backup, rsync, hooks
+                                             rsync -n -i + cleanup/divert plan
+                                             record orig, backup, apply, hooks
 ```
 
 the control machine never needs root. the host never sees the repo, other
@@ -44,8 +47,9 @@ common/
   depends/        optional, merged into $STAGE/depends for tools
   perms           optional
   hooks           optional
+  diverted        optional, newline-separated relative paths to remove on host
 hosts/<host>/
-  overlay/ toolbox/ depends/ perms hooks
+  overlay/ toolbox/ depends/ perms hooks diverted
 ```
 
 other files in a layer (Makefile, README.md) are ignored by cinch.
@@ -94,16 +98,18 @@ and removed immediately after sending to the host so secrets do not linger
 in the local cache.
 
 1. for each layer in order, copy `overlay/` into `stage/files/` and
-   `toolbox/` into `stage/toolbox/`. a later layer overwrites a path an
-   earlier one also has (R2). this replaces scripts/sync's two-source rsync,
-   which is first-source-wins. a path that is a file in one layer and a
-   directory in another is an error, never a silent merge.
+   `toolbox/` into `stage/toolbox/`, and read optional `diverted`. a later
+   layer wins per path (R2, R21): a later `overlay/` entry replaces an earlier
+   `overlay/` entry or un-diverts an earlier `diverted` entry, and a later
+   `diverted` entry removes an earlier layer's `overlay/` entry. a path that is
+   a file in one layer and a directory in another, or appears in both `overlay/`
+   and `diverted` in the same layer, is an error.
 2. normalize every mode (R3): files 0644, executable files 0755, dirs 0755.
    symlinks are kept as symlinks.
 3. apply `perms` rules (below), which can change modes and record owners.
 4. concatenate every layer's `hooks` in layer order into `stage/hooks`.
-5. write `owners`, `dirs`, `env`, `meta` (`HOST`, `ROOT`, `KEEP_RUNS`) and the
-   embedded `cinch-host`.
+5. write `manifest`, `diverted`, `owners`, `dirs`, `env`, `meta` (`HOST`,
+   `ROOT`, `KEEP_RUNS`) and the embedded `cinch-host`.
 
 `cinch stage <host> <dir>` writes the stage to a directory for inspection.
 it refuses to overwrite an existing non-empty directory unless it carries a
@@ -162,15 +168,15 @@ local or remote is decided per host (R8, R10):
 (R17).
 
 the stage is sent with
-`rsync -rlp --checksum --delete stage/ <host>:$ROOT/$STATE/<subdir>/`. rsync
+`rsync -rlp --checksum --delete stage/ <host>:$ROOT/$STATE/preview/`. rsync
 runs as root on the host and without `--owner`, so everything arrives
 root:root. the state directory is created 0700 first, through
-`--rsync-path="mkdir -p -m 0700 ... && rsync"`. batch pushes (`-y`) send
-directly to `stage/`; interactive pushes, dry-run pushes, and `cinch run` send
-to `preview/` so they never overwrite the last actually-applied stage cached on
-the host (an interactive push promotes `preview/` to `stage/` only after the
-user confirms). when running interactively over default `ssh` from a terminal,
-cinch passes `-t` so prompts in tools like `apt-get` get a pty.
+`--rsync-path="mkdir -p -m 0700 ... && rsync"`. all pushes and `cinch run` send
+to `preview/` so the previously applied stage in `stage/` stays intact for
+diffing disappeared managed paths and offline recovery; `cinch-host push`
+promotes `preview/` to `stage/` only after planning changes (and confirming in
+interactive mode). when running interactively over default `ssh` from a
+terminal, cinch passes `-t` so prompts in tools like `apt-get` get a pty.
 
 ## host runner (`cinch-host`)
 
@@ -189,26 +195,53 @@ cached stage, rolling back, listing runs, or running merged tools offline).
 3. compare: `rsync -n -i --relative --no-implied-dirs --checksum --perms
    --owner --group --links --devices --files-from=list stage/files/ $ROOT/`.
    `--checksum` without `--times` means a new checkout's mtimes never count
-   as a change (R6). every itemized line is a changed path.
-4. preview: print the itemized lines, `diff -u` for changed world-readable
-   regular files (skipping diffs for non-world-readable private files), and
-   run matching hooks with CINCH_DRYRUN=1 (R15, R16). stop.
+   as a change (R6). in addition, plan cleanup and diversions before promoting
+   `preview/` to `stage/`:
+   - paths in `diverted` that exist on `$ROOT` are planned for diversion
+     (directories are refused).
+   - paths previously tracked (union of previous `stage/manifest` or legacy
+     `stage/files/`, previous `stage/diverted`, `orig/files/`, and
+     `orig/created`) that are absent from both the new `manifest` and new
+     `diverted` are planned for restoration from `orig/files/` if a pre-cinch
+     original was saved, or removal if cinch created them (R20, R21).
+4. preview: print itemized lines, `would divert`/`would remove`/`would restore`
+   lines, `diff -u` for changed world-readable regular files (skipping diffs
+   for non-world-readable private files), and run matching hooks with
+   CINCH_DRYRUN=1 (R15, R16). stop.
 5. install: acquire an atomic lock directory `$ROOT/$STATE/lock`. unless `-y`
    or `CINCH_BATCH=1` is set, show the preview (diffs and dry-run hooks) and
    prompt `[Y/n]` before mutating, aborting non-zero if declined (no prompt if
    there are no changes). once confirmed, promote `preview/` to `stage/` if
-   needed, copy the changed paths that exist in $ROOT into `runs/<id>/backup/`
-   with `rsync -dlptgoD --checksum --relative --no-implied-dirs`, keeping
-   owners and modes without recursing or clobbering untouched parent
-   directories, snapshot `hooks`, `env`, and `toolbox/` into `runs/<id>/`, and
-   save the itemized lines in `runs/<id>/changes` (R11). then run the same
-   rsync without `-n`, prune older runs beyond `keep_runs`, and run the hooks
-   with `CINCH_DRYRUN=0` and `CINCH_BATCH=1`. a failing hook leaves installed
-   files in place so the operator can inspect or run `rollback`.
+   needed, record pre-cinch host baselines into `$ROOT/$STATE/orig/` on first
+   touch (`orig/files/` for pre-existing files/symlinks, `orig/created` and
+   `orig/created_dirs` for newly created paths), copy all affected existing
+   paths into `runs/<id>/backup/` with
+   `rsync -dlptgoD --checksum --relative --no-implied-dirs`, snapshot `hooks`,
+   `env`, `toolbox/`, and orig undo metadata into `runs/<id>/`, and save all
+   actions in `runs/<id>/changes` (R11). then run rsync without `-n`, apply
+   diversions, removals, restores from `orig/files/`, and empty-dir pruning for
+   `orig/created_dirs`, prune older runs beyond `keep_runs`, and run hooks with
+   `CINCH_DRYRUN=0` and `CINCH_BATCH=1`. a failing hook leaves applied changes
+   in place so the operator can inspect or run `rollback`.
 
 `<id>` is `date -u +%Y%m%dT%H%M%SZ`.
 
-nothing is ever deleted from $ROOT by an install.
+### baseline tracking and `diverted`
+
+`$ROOT/$STATE/orig/` (0700) records the pre-cinch host state the first time
+cinch touches a path, and is never overwritten by subsequent pushes while that
+path stays managed or diverted:
+
+- if a path existed on `$ROOT` (file or symlink), its original copy (mode,
+  owner, group, symlink target) is saved to `orig/files/<rel>`.
+- if a path did not exist on `$ROOT`, it is listed in `orig/created` (and newly
+  created directories in `orig/created_dirs`).
+- when a path disappears from both `overlay/` and `diverted`, cinch restores
+  `orig/files/<rel>` back to `$ROOT` if present (putting the pre-cinch file
+  back), or deletes the cinch-created file and prunes empty directories listed
+  in `orig/created_dirs`.
+- rolling back a run restores both `$ROOT` and `$ROOT/$STATE/orig/` to their
+  pre-run state.
 
 ## hooks
 

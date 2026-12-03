@@ -31,8 +31,15 @@ letters in brackets refer to the operations requirement codes.
 - R9. the host side needs POSIX sh and rsync only, so termux and openwrt
   qualify.
 - R10. the host running cinch is installed locally through sudo, without ssh.
-- R11. every changed file is backed up before it is replaced, and a run can be
-  rolled back.
+- R11. every changed, removed, restored, or diverted file is backed up before
+  it is modified, and a run can be rolled back.
+- R20. when a previously managed file leaves the config (renamed or deleted),
+  cinch restores its pre-cinch host original if one existed when cinch first
+  touched the path, or removes the file (and empty directories cinch created).
+- R21. a per-layer `diverted` file lists relative host paths to remove even if
+  cinch never managed them; originals are preserved in `$STATE/orig/` so
+  removing a path from `diverted` restores it. later layers override earlier
+  layers between `overlay/` and `diverted`.
 
 ## hooks
 
@@ -69,4 +76,3 @@ letters in brackets refer to the operations requirement codes.
 - templates fed from a per-host secrets dir outside the repo [T]
 - per-layer `packages` lists through apt/opkg/pkg hooks [A]
 - facts and host variables [F] [V]
-- deleting files that left the config (slack does not either)

@@ -211,11 +211,7 @@ fn resolve_hosts(cfg: &Config, cli_hosts: &[String]) -> Result<Vec<String>, Stri
 
 fn push_host(ctx: &ExecCtx, host: &str) -> Result<(), String> {
     validate_host(host)?;
-    let subdir = if ctx.dry_run || !ctx.batch {
-        PREVIEW_SUBDIR
-    } else {
-        STAGE_SUBDIR
-    };
+    let subdir = PREVIEW_SUBDIR;
     let mut args = Vec::with_capacity(3);
     if ctx.dry_run {
         args.push("-n");

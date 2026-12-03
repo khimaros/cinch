@@ -92,9 +92,26 @@ common/
   depends/    optional, merged into $STAGE/depends for tools like `provision`
   perms       optional, `path owner group mode` rules (`-` keeps default)
   hooks       optional, `pattern command...` lines (sh `case` patterns)
+  diverted    optional, relative host paths to remove (restored if later un-diverted)
 hosts/<host>/
-  overlay/ toolbox/ depends/ perms hooks
+  overlay/ toolbox/ depends/ perms hooks diverted
 ```
+
+### managed file cleanup and `diverted`
+
+on first touch of a path, cinch records its pre-cinch state under
+`$ROOT/$STATE/orig/` (saving any pre-existing file or symlink into
+`orig/files/`, or marking cinch-created paths in `orig/created`).
+
+- when a managed file is renamed or removed from `overlay/`, the next push
+  restores its pre-cinch original from `orig/files/` if one existed, or removes
+  the cinch-created file and prunes empty directories cinch created.
+- a per-layer `diverted` file lists relative paths (one per line, `#` comments
+  ignored) to remove from `$ROOT` even if cinch never managed them; later layers
+  override earlier layers between `overlay/` and `diverted`. removing a path
+  from `diverted` restores the saved original from `orig/files/`.
+- all removals, diversions, and restores preview with diffs (skipping private
+  files), trigger matching hooks, and undo cleanly via `cinch rollback`.
 
 ### hooks contract
 

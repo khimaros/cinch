@@ -1,6 +1,6 @@
 //! stage construction: layer merging, mode normalization, perms, and metadata.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Write};
@@ -23,6 +23,8 @@ const TOOLBOX_DIR: &str = "toolbox";
 const DEPENDS_DIR: &str = "depends";
 const PERMS_FILE: &str = "perms";
 const HOOKS_FILE: &str = "hooks";
+const DIVERTED_FILE: &str = "diverted";
+const MANIFEST_FILE: &str = "manifest";
 const HOST_SCRIPT_NAME: &str = "cinch-host";
 const HOST_SCRIPT: &str = include_str!("cinch-host");
 const RESERVED_ENV: &[&str] = &[
@@ -80,6 +82,7 @@ pub fn build_stage(
     let mut file_entries = BTreeMap::new();
     let mut tool_entries = BTreeMap::new();
     let mut depends_entries = BTreeMap::new();
+    let mut diverted = BTreeSet::new();
     let mut rules = Vec::new();
     let mut hooks = Vec::new();
     let mut seen_hooks = HashSet::new();
@@ -89,7 +92,15 @@ pub fn build_stage(
         if !layer.is_dir() {
             continue;
         }
-        merge_optional_tree(&layer.join(OVERLAY_DIR), &files_dir, &mut file_entries)?;
+        let added = merge_optional_tree(&layer.join(OVERLAY_DIR), &files_dir, &mut file_entries)?;
+        let layer_overlay = reconcile_overlay_diverted(&added, &file_entries, &mut diverted)?;
+        load_optional_diverted(
+            &layer.join(DIVERTED_FILE),
+            &files_dir,
+            &mut file_entries,
+            &layer_overlay,
+            &mut diverted,
+        )?;
         merge_optional_tree(&layer.join(TOOLBOX_DIR), &toolbox_dir, &mut tool_entries)?;
         merge_optional_tree(&layer.join(DEPENDS_DIR), &depends_dir, &mut depends_entries)?;
         load_optional_perms(&layer.join(PERMS_FILE), &mut rules)?;
@@ -99,7 +110,19 @@ pub fn build_stage(
     normalize_tree(&toolbox_dir, &tool_entries)?;
     normalize_tree(&depends_dir, &depends_entries)?;
     let (owners, dirs) = apply_perms(&files_dir, &file_entries, &rules)?;
+    let manifest: Vec<String> = file_entries
+        .iter()
+        .filter(|(_, kind)| !matches!(kind, EntryKind::Dir))
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    let diverted_lines: Vec<String> = diverted.into_iter().collect();
 
+    write_lines(&stage_dir.join(MANIFEST_FILE), &manifest, PRIVATE_FILE_MODE)?;
+    write_lines(
+        &stage_dir.join(DIVERTED_FILE),
+        &diverted_lines,
+        PRIVATE_FILE_MODE,
+    )?;
     write_lines(&stage_dir.join("hooks"), &hooks, PRIVATE_FILE_MODE)?;
     write_lines(&stage_dir.join("owners"), &owners, PRIVATE_FILE_MODE)?;
     write_lines(&stage_dir.join("dirs"), &dirs, PRIVATE_FILE_MODE)?;
@@ -183,11 +206,12 @@ fn merge_optional_tree(
     src: &Path,
     dst: &Path,
     entries: &mut BTreeMap<String, EntryKind>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
+    let mut added = Vec::new();
     if src.is_dir() {
-        merge_tree(src, dst, "", entries)?;
+        merge_tree(src, dst, "", entries, &mut added)?;
     }
-    Ok(())
+    Ok(added)
 }
 
 fn merge_tree(
@@ -195,6 +219,7 @@ fn merge_tree(
     dst: &Path,
     prefix: &str,
     entries: &mut BTreeMap<String, EntryKind>,
+    added: &mut Vec<String>,
 ) -> Result<(), String> {
     let mut children: Vec<_> = fs::read_dir(src)
         .map_err(|e| format!("cannot read {}: {e}", src.display()))?
@@ -212,7 +237,7 @@ fn merge_tree(
         } else {
             format!("{prefix}/{name_str}")
         };
-        copy_entry(&child.path(), &dst.join(&name), &rel, entries)?;
+        copy_entry(&child.path(), &dst.join(&name), &rel, entries, added)?;
     }
     Ok(())
 }
@@ -222,6 +247,7 @@ fn copy_entry(
     dst_path: &Path,
     rel: &str,
     entries: &mut BTreeMap<String, EntryKind>,
+    added: &mut Vec<String>,
 ) -> Result<(), String> {
     let meta = fs::symlink_metadata(src_path)
         .map_err(|e| format!("cannot stat {}: {e}", src_path.display()))?;
@@ -230,7 +256,8 @@ fn copy_entry(
     if ftype.is_dir() {
         ensure_dir_no_conflict(dst_path, rel)?;
         entries.insert(rel.to_string(), EntryKind::Dir);
-        merge_tree(src_path, dst_path, rel, entries)
+        added.push(rel.to_string());
+        merge_tree(src_path, dst_path, rel, entries, added)
     } else if ftype.is_symlink() {
         remove_non_dir_or_conflict(dst_path, rel)?;
         let target = fs::read_link(src_path)
@@ -238,16 +265,132 @@ fn copy_entry(
         symlink(&target, dst_path)
             .map_err(|e| format!("cannot symlink {}: {e}", dst_path.display()))?;
         entries.insert(rel.to_string(), EntryKind::Symlink);
+        added.push(rel.to_string());
         Ok(())
     } else if ftype.is_file() {
         remove_non_dir_or_conflict(dst_path, rel)?;
         copy_file_private(src_path, dst_path)?;
         let is_exec = (meta.mode() & 0o111) != 0;
         entries.insert(rel.to_string(), EntryKind::File { is_exec });
+        added.push(rel.to_string());
         Ok(())
     } else {
         Err(format!("unsupported file type at {}", src_path.display()))
     }
+}
+
+fn reconcile_overlay_diverted(
+    added: &[String],
+    entries: &BTreeMap<String, EntryKind>,
+    diverted: &mut BTreeSet<String>,
+) -> Result<HashSet<String>, String> {
+    let mut layer_overlay = HashSet::new();
+    for rel in added {
+        match entries.get(rel) {
+            Some(EntryKind::Dir) => {
+                if diverted.contains(rel) {
+                    return Err(format!(
+                        "layer conflict on '{rel}': directory conflicts with diverted path"
+                    ));
+                }
+            }
+            Some(EntryKind::File { .. } | EntryKind::Symlink) => {
+                diverted.remove(rel);
+                layer_overlay.insert(rel.clone());
+            }
+            None => {}
+        }
+    }
+    Ok(layer_overlay)
+}
+
+fn load_optional_diverted(
+    path: &Path,
+    files_dir: &Path,
+    entries: &mut BTreeMap<String, EntryKind>,
+    layer_overlay: &HashSet<String>,
+    diverted: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        validate_diverted_path(line, path, idx + 1)?;
+        if layer_overlay.contains(line) {
+            return Err(format!(
+                "layer conflict on '{line}': path appears in both overlay and diverted"
+            ));
+        }
+        match entries.get(line) {
+            Some(EntryKind::Dir) => {
+                return Err(format!(
+                    "layer conflict on '{line}': diverted path is a directory in overlay"
+                ));
+            }
+            Some(EntryKind::File { .. } | EntryKind::Symlink) => {
+                let staged = files_dir.join(line);
+                fs::remove_file(&staged)
+                    .map_err(|e| format!("cannot remove {}: {e}", staged.display()))?;
+                entries.remove(line);
+                prune_empty_stage_dirs(files_dir, line, entries)?;
+            }
+            None => {}
+        }
+        diverted.insert(line.to_string());
+    }
+    Ok(())
+}
+
+fn validate_diverted_path(rel: &str, file: &Path, line_no: usize) -> Result<(), String> {
+    if rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "{}:{}: invalid diverted path '{}'",
+            file.display(),
+            line_no,
+            rel
+        ));
+    }
+    Ok(())
+}
+
+fn prune_empty_stage_dirs(
+    files_dir: &Path,
+    removed_rel: &str,
+    entries: &mut BTreeMap<String, EntryKind>,
+) -> Result<(), String> {
+    let mut cur = Path::new(removed_rel).parent();
+    while let Some(parent) = cur {
+        let Some(rel) = parent.to_str() else {
+            break;
+        };
+        if rel.is_empty() {
+            break;
+        }
+        let dir_path = files_dir.join(rel);
+        let is_empty = fs::read_dir(&dir_path)
+            .map_err(|e| format!("cannot read {}: {e}", dir_path.display()))?
+            .next()
+            .is_none();
+        if !is_empty {
+            break;
+        }
+        fs::remove_dir(&dir_path)
+            .map_err(|e| format!("cannot remove {}: {e}", dir_path.display()))?;
+        entries.remove(rel);
+        cur = parent.parent();
+    }
+    Ok(())
 }
 
 fn ensure_dir_no_conflict(dst_path: &Path, rel: &str) -> Result<(), String> {

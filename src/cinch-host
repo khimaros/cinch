@@ -8,6 +8,10 @@ ORIG_PATH=$PATH
 STAGE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 STATE_DIR=$(dirname -- "$STAGE")
 RUNS_DIR="$STATE_DIR/runs"
+ORIG_DIR="$STATE_DIR/orig"
+ORIG_FILES="$ORIG_DIR/files"
+ORIG_CREATED="$ORIG_DIR/created"
+ORIG_CREATED_DIRS="$ORIG_DIR/created_dirs"
 
 HOST=""
 ROOT=""
@@ -215,10 +219,77 @@ run_rsync_backup() {
 
 extract_rel() {
     case "$1" in
-        ?L*) EXTRACTED_REL=${2%% -> *} ;;
-        ?d*) EXTRACTED_REL=${2%/} ;;
-        *)   EXTRACTED_REL=$2 ;;
+        '<L'*|'>L'*|[ch.*]L*) EXTRACTED_REL=${2%% -> *} ;;
+        '<d'*|'>d'*|[ch.*]d*) EXTRACTED_REL=${2%/} ;;
+        *)                    EXTRACTED_REL=$2 ;;
     esac
+}
+
+path_exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+file_has_line() {
+    [ -f "$1" ] && grep -Fxq -- "$2" "$1"
+}
+
+append_unique_line() {
+    if ! file_has_line "$1" "$2"; then
+        printf '%s\n' "$2" >> "$1"
+    fi
+}
+
+remove_lines_from_file() {
+    target_file=$1
+    drop_file=$2
+    [ -f "$target_file" ] && [ -s "$drop_file" ] || return 0
+    tmp_filt="$TMP_DIR/filt.$$"
+    : > "$tmp_filt"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        if ! file_has_line "$drop_file" "$line"; then
+            printf '%s\n' "$line" >> "$tmp_filt"
+        fi
+    done < "$target_file"
+    mv "$tmp_filt" "$target_file"
+}
+
+dir_is_empty() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    [ -z "$(ls -A -- "$1" 2>/dev/null)" ]
+}
+
+prune_empty_ancestors() {
+    base_dir=$1
+    cur=$(dirname -- "$2")
+    while [ "$cur" != "." ] && [ "$cur" != "/" ] && [ -n "$cur" ]; do
+        rmdir -- "$base_dir/$cur" 2>/dev/null || break
+        cur=$(dirname -- "$cur")
+    done
+}
+
+ensure_parent_dirs() {
+    dst_prefix=$1
+    list_file=$2
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        parent=$(dirname -- "$dst_prefix/$rel")
+        if [ ! -d "$parent" ]; then
+            mkdir -p "$parent"
+        fi
+    done < "$list_file"
+}
+
+orig_has_path() {
+    path_exists "$ORIG_FILES/$1" || file_has_line "$ORIG_CREATED" "$1"
+}
+
+list_non_dirs() {
+    [ -d "$1" ] || return 0
+    (cd "$1" && find . ! -type d) | while IFS= read -r p; do
+        [ "$p" = "." ] && continue
+        printf '%s\n' "${p#./}"
+    done
 }
 
 extract_changed_paths() {
@@ -265,6 +336,19 @@ print_file_diff() {
     fi
 }
 
+print_delete_diff() {
+    old_path=$1
+    rel=$2
+    if [ ! -L "$old_path" ] && [ -f "$old_path" ]; then
+        if ! is_world_readable "$old_path"; then
+            printf 'cinch: %s: diff skipped for private file %s\n' "$HOST" "$rel"
+            return 0
+        fi
+        command -v diff >/dev/null 2>&1 || return 0
+        diff -u -- "$old_path" /dev/null || true
+    fi
+}
+
 print_preview_diffs() {
     changes_file=$1
     src_root=$2
@@ -277,6 +361,24 @@ print_preview_diffs() {
         rel=$EXTRACTED_REL
         print_file_diff "$ROOT_PREFIX/$rel" "$src_root/$rel" "$rel"
     done < "$changes_file"
+}
+
+print_cleanup_previews() {
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf 'cinch: %s: would divert %s\n' "$HOST" "$rel"
+        print_delete_diff "$ROOT_PREFIX/$rel" "$rel"
+    done < "$TMP_DIR/to_divert"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf 'cinch: %s: would remove %s\n' "$HOST" "$rel"
+        print_delete_diff "$ROOT_PREFIX/$rel" "$rel"
+    done < "$TMP_DIR/to_remove"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf 'cinch: %s: would restore %s\n' "$HOST" "$rel"
+        print_file_diff "$ROOT_PREFIX/$rel" "$ORIG_FILES/$rel" "$rel"
+    done < "$TMP_DIR/to_restore"
 }
 
 confirm_action() {
@@ -411,15 +513,225 @@ alloc_run_dir() {
     mkdir -p "$RUN_DIR" "$RUN_DIR/backup"
 }
 
+collect_prev_tracked() {
+    out_file=$1
+    prev_stage="$STATE_DIR/stage"
+    {
+        if [ -f "$prev_stage/manifest" ]; then
+            cat "$prev_stage/manifest"
+        elif [ -d "$prev_stage/files" ]; then
+            list_non_dirs "$prev_stage/files"
+        fi
+        [ -f "$prev_stage/diverted" ] && cat "$prev_stage/diverted"
+        list_non_dirs "$ORIG_FILES"
+        [ -f "$ORIG_CREATED" ] && cat "$ORIG_CREATED"
+    } | LC_ALL=C sort -u > "$out_file"
+}
+
+plan_cleanup() {
+    : > "$TMP_DIR/to_divert"
+    : > "$TMP_DIR/to_remove"
+    : > "$TMP_DIR/to_restore"
+    : > "$TMP_DIR/stale_orig_files"
+    : > "$TMP_DIR/stale_orig_created"
+
+    if [ -s "$STAGE/diverted" ]; then
+        while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            if [ ! -L "$ROOT_PREFIX/$rel" ] && [ -d "$ROOT_PREFIX/$rel" ]; then
+                printf 'cinch: %s: refusing to divert directory %s\n' "$HOST" "$rel" >&2
+                return 1
+            fi
+            if path_exists "$ROOT_PREFIX/$rel"; then
+                printf '%s\n' "$rel" >> "$TMP_DIR/to_divert"
+            fi
+        done < "$STAGE/diverted"
+    fi
+
+    collect_prev_tracked "$TMP_DIR/prev_tracked"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if file_has_line "$STAGE/manifest" "$rel" || file_has_line "$STAGE/diverted" "$rel"; then
+            continue
+        fi
+        classify_disappeared "$rel"
+    done < "$TMP_DIR/prev_tracked"
+}
+
+classify_disappeared() {
+    rel=$1
+    if path_exists "$ORIG_FILES/$rel"; then
+        if ! path_exists "$ROOT_PREFIX/$rel"; then
+            printf '%s\n' "$rel" >> "$TMP_DIR/to_restore"
+            return 0
+        fi
+        printf '%s\n' "$rel" > "$TMP_DIR/one_rel"
+        diff_out=$(run_rsync_backup -n "$TMP_DIR/one_rel" "$ORIG_FILES/" "$ROOT_SLASH")
+        if [ -n "$diff_out" ]; then
+            printf '%s\n' "$rel" >> "$TMP_DIR/to_restore"
+        else
+            printf '%s\n' "$rel" >> "$TMP_DIR/stale_orig_files"
+        fi
+    else
+        if [ ! -L "$ROOT_PREFIX/$rel" ] && [ -d "$ROOT_PREFIX/$rel" ]; then
+            return 0
+        fi
+        if path_exists "$ROOT_PREFIX/$rel"; then
+            printf '%s\n' "$rel" >> "$TMP_DIR/to_remove"
+        elif file_has_line "$ORIG_CREATED" "$rel"; then
+            printf '%s\n' "$rel" >> "$TMP_DIR/stale_orig_created"
+        fi
+    fi
+}
+
+build_all_changes() {
+    out_file=$1
+    cp "$TMP_DIR/rsync_changes" "$out_file"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf 'diverted %s\n' "$rel" >> "$out_file"
+    done < "$TMP_DIR/to_divert"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf 'removed %s\n' "$rel" >> "$out_file"
+    done < "$TMP_DIR/to_remove"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf 'restored %s\n' "$rel" >> "$out_file"
+    done < "$TMP_DIR/to_restore"
+}
+
+plan_push() {
+    apply_owners
+    build_list "$TMP_DIR/list"
+    : > "$TMP_DIR/rsync_changes"
+    if [ -s "$TMP_DIR/list" ]; then
+        run_rsync_sync -n "$TMP_DIR/list" > "$TMP_DIR/rsync_changes"
+    fi
+    plan_cleanup
+    build_all_changes "$TMP_DIR/changes"
+}
+
+record_orig_baseline() {
+    mkdir -p "$ORIG_DIR" "$ORIG_FILES"
+    chmod 0700 "$ORIG_DIR" "$ORIG_FILES"
+    : > "$RUN_DIR/orig_added_files"
+    : > "$RUN_DIR/orig_added_created"
+    : > "$RUN_DIR/orig_added_dirs"
+
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        code=${line%% *}
+        rest=${line#* }
+        extract_rel "$code" "$rest"
+        rel=$EXTRACTED_REL
+        case "$code" in
+            '<d'*|'>d'*|[ch.*]d*)
+                case "$code" in
+                    ??+++++++++)
+                        if ! file_has_line "$ORIG_CREATED_DIRS" "$rel"; then
+                            printf '%s\n' "$rel" >> "$ORIG_CREATED_DIRS"
+                            printf '%s\n' "$rel" >> "$RUN_DIR/orig_added_dirs"
+                        fi
+                        ;;
+                esac
+                ;;
+            *)
+                if ! orig_has_path "$rel"; then
+                    if path_exists "$ROOT_PREFIX/$rel"; then
+                        printf '%s\n' "$rel" >> "$RUN_DIR/orig_added_files"
+                    else
+                        printf '%s\n' "$rel" >> "$ORIG_CREATED"
+                        printf '%s\n' "$rel" >> "$RUN_DIR/orig_added_created"
+                    fi
+                fi
+                ;;
+        esac
+    done < "$TMP_DIR/rsync_changes"
+
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if ! orig_has_path "$rel" && path_exists "$ROOT_PREFIX/$rel"; then
+            printf '%s\n' "$rel" >> "$RUN_DIR/orig_added_files"
+        fi
+    done < "$TMP_DIR/to_divert"
+
+    if [ -s "$RUN_DIR/orig_added_files" ]; then
+        run_rsync_backup "" "$RUN_DIR/orig_added_files" "$ROOT_SLASH" "$ORIG_FILES/"
+    fi
+}
+
+cleanup_stale_orig() {
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        rm -f -- "$ORIG_FILES/$rel"
+        prune_empty_ancestors "$ORIG_FILES" "$rel"
+    done < "$TMP_DIR/stale_orig_files"
+    remove_lines_from_file "$ORIG_CREATED" "$TMP_DIR/stale_orig_created"
+}
+
+apply_cleanup_and_orig() {
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        rm -f -- "$ROOT_PREFIX/$rel"
+    done < "$TMP_DIR/to_divert"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        rm -f -- "$ROOT_PREFIX/$rel"
+    done < "$TMP_DIR/to_remove"
+
+    if [ -s "$TMP_DIR/to_restore" ]; then
+        ensure_parent_dirs "$ROOT_PREFIX" "$TMP_DIR/to_restore"
+        run_rsync_backup "" "$TMP_DIR/to_restore" "$ORIG_FILES/" "$ROOT_SLASH"
+    fi
+
+    cat "$TMP_DIR/to_restore" "$TMP_DIR/stale_orig_files" | LC_ALL=C sort -u \
+        > "$RUN_DIR/orig_removed_files"
+    if [ -s "$RUN_DIR/orig_removed_files" ]; then
+        mkdir -p "$RUN_DIR/orig_removed/files"
+        run_rsync_backup "" "$RUN_DIR/orig_removed_files" "$ORIG_FILES/" "$RUN_DIR/orig_removed/files/"
+        while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            rm -f -- "$ORIG_FILES/$rel"
+            prune_empty_ancestors "$ORIG_FILES" "$rel"
+        done < "$RUN_DIR/orig_removed_files"
+    fi
+
+    cat "$TMP_DIR/to_remove" "$TMP_DIR/stale_orig_created" | LC_ALL=C sort -u \
+        > "$RUN_DIR/orig_removed_created"
+    remove_lines_from_file "$ORIG_CREATED" "$RUN_DIR/orig_removed_created"
+
+    prune_created_dirs
+}
+
+prune_created_dirs() {
+    [ -s "$ORIG_CREATED_DIRS" ] || return 0
+    : > "$RUN_DIR/orig_removed_dirs"
+    : > "$TMP_DIR/pruned_dirs"
+    LC_ALL=C sort -r "$ORIG_CREATED_DIRS" | while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        [ ! -d "$STAGE/files/$d" ] || continue
+        if dir_is_empty "$ROOT_PREFIX/$d"; then
+            printf '%s\n' "$d" > "$TMP_DIR/one_dir"
+            run_rsync_backup "" "$TMP_DIR/one_dir" "$ROOT_SLASH" "$RUN_DIR/backup/"
+            if rmdir -- "$ROOT_PREFIX/$d" 2>/dev/null; then
+                printf '%s\n' "$d" >> "$RUN_DIR/backed_up"
+                printf '%s\n' "$d" >> "$RUN_DIR/orig_removed_dirs"
+            fi
+        elif ! path_exists "$ROOT_PREFIX/$d"; then
+            printf '%s\n' "$d" >> "$RUN_DIR/orig_removed_dirs"
+        fi
+    done
+    remove_lines_from_file "$ORIG_CREATED_DIRS" "$RUN_DIR/orig_removed_dirs"
+}
+
 do_preview() {
     acquire_lock
     init_tmp
-    apply_owners
-    build_list "$TMP_DIR/list"
-    [ -s "$TMP_DIR/list" ] || return 0
-    run_rsync_sync -n "$TMP_DIR/list" > "$TMP_DIR/changes"
+    plan_push
     [ -s "$TMP_DIR/changes" ] || return 0
-    print_preview_diffs "$TMP_DIR/changes" "$STAGE/files"
+    print_preview_diffs "$TMP_DIR/rsync_changes" "$STAGE/files"
+    print_cleanup_previews
     run_hooks "$TMP_DIR/changes" 1 "$STAGE" "$BATCH"
 }
 
@@ -443,23 +755,47 @@ prune_runs() {
     done
 }
 
+backup_run_paths() {
+    : > "$RUN_DIR/backed_up"
+    : > "$RUN_DIR/restored_created"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        code=${line%% *}
+        rest=${line#* }
+        extract_rel "$code" "$rest"
+        rel=$EXTRACTED_REL
+        if path_exists "$ROOT_PREFIX/$rel"; then
+            printf '%s\n' "$rel" >> "$RUN_DIR/backed_up"
+        fi
+    done < "$TMP_DIR/rsync_changes"
+    cat "$TMP_DIR/to_divert" "$TMP_DIR/to_remove" >> "$RUN_DIR/backed_up"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if path_exists "$ROOT_PREFIX/$rel"; then
+            printf '%s\n' "$rel" >> "$RUN_DIR/backed_up"
+        else
+            printf '%s\n' "$rel" >> "$RUN_DIR/restored_created"
+        fi
+    done < "$TMP_DIR/to_restore"
+
+    if [ -s "$RUN_DIR/backed_up" ]; then
+        run_rsync_backup "" "$RUN_DIR/backed_up" "$ROOT_SLASH" "$RUN_DIR/backup/"
+    fi
+}
+
 do_install() {
     acquire_lock
     init_tmp
-    apply_owners
-    build_list "$TMP_DIR/list"
-    if [ ! -s "$TMP_DIR/list" ]; then
-        promote_stage
-        return 0
-    fi
-    run_rsync_sync -n "$TMP_DIR/list" > "$TMP_DIR/changes"
+    plan_push
     if [ ! -s "$TMP_DIR/changes" ]; then
+        cleanup_stale_orig
         promote_stage
         return 0
     fi
 
     if [ "$BATCH" -ne 1 ]; then
-        print_preview_diffs "$TMP_DIR/changes" "$STAGE/files"
+        print_preview_diffs "$TMP_DIR/rsync_changes" "$STAGE/files"
+        print_cleanup_previews
         run_hooks "$TMP_DIR/changes" 1 "$STAGE" 0
         if ! confirm_action "apply changes?"; then
             printf 'cinch: %s: aborted\n' "$HOST" >&2
@@ -474,26 +810,17 @@ do_install() {
     cp "$STAGE/hooks" "$RUN_DIR/hooks"
     cp "$STAGE/env" "$RUN_DIR/env"
     cp -Rp "$STAGE/toolbox" "$RUN_DIR/toolbox"
-    : > "$RUN_DIR/backed_up"
-    while IFS= read -r line; do
-        [ -n "$line" ] || continue
-        code=${line%% *}
-        rest=${line#* }
-        extract_rel "$code" "$rest"
-        rel=$EXTRACTED_REL
-        if [ -e "$ROOT_PREFIX/$rel" ] || [ -L "$ROOT_PREFIX/$rel" ]; then
-            printf '%s\n' "$rel" >> "$RUN_DIR/backed_up"
-        fi
-    done < "$RUN_DIR/changes"
+    record_orig_baseline
+    backup_run_paths
 
-    if [ -s "$RUN_DIR/backed_up" ]; then
-        run_rsync_backup "" "$RUN_DIR/backed_up" "$ROOT_SLASH" "$RUN_DIR/backup/"
-    fi
     while IFS= read -r line; do
         printf 'cinch: %s: %s\n' "$HOST" "$line"
     done < "$RUN_DIR/changes"
 
-    run_rsync_sync "" "$TMP_DIR/list" >/dev/null
+    if [ -s "$TMP_DIR/list" ]; then
+        run_rsync_sync "" "$TMP_DIR/list" >/dev/null
+    fi
+    apply_cleanup_and_orig
     prune_runs "$KEEP_RUNS"
     run_hooks "$RUN_DIR/changes" 0 "$RUN_DIR" 1
 }
@@ -538,19 +865,54 @@ select_run_id() {
     SELECTED_RUN=$latest
 }
 
+rollback_orig_state() {
+    run_dir=$1
+    if [ -s "$run_dir/orig_removed_files" ] && [ -d "$run_dir/orig_removed/files" ]; then
+        mkdir -p "$ORIG_DIR" "$ORIG_FILES"
+        chmod 0700 "$ORIG_DIR" "$ORIG_FILES"
+        ensure_parent_dirs "$ORIG_FILES" "$run_dir/orig_removed_files"
+        run_rsync_backup "" "$run_dir/orig_removed_files" \
+            "$run_dir/orig_removed/files/" "$ORIG_FILES/"
+    fi
+    if [ -s "$run_dir/orig_removed_created" ]; then
+        mkdir -p "$ORIG_DIR"
+        while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            append_unique_line "$ORIG_CREATED" "$rel"
+        done < "$run_dir/orig_removed_created"
+    fi
+    if [ -s "$run_dir/orig_removed_dirs" ]; then
+        mkdir -p "$ORIG_DIR"
+        while IFS= read -r d; do
+            [ -n "$d" ] || continue
+            append_unique_line "$ORIG_CREATED_DIRS" "$d"
+        done < "$run_dir/orig_removed_dirs"
+    fi
+    if [ -s "$run_dir/orig_added_files" ]; then
+        while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            rm -f -- "$ORIG_FILES/$rel"
+            prune_empty_ancestors "$ORIG_FILES" "$rel"
+        done < "$run_dir/orig_added_files"
+    fi
+    remove_lines_from_file "$ORIG_CREATED" "$run_dir/orig_added_created"
+    remove_lines_from_file "$ORIG_CREATED_DIRS" "$run_dir/orig_added_dirs"
+}
+
 preview_rollback() {
     run_dir=$1
     hook_base=$2
     batch=$3
     printf 'cinch: %s: would roll back %s\n' "$HOST" "$SELECTED_RUN"
     if [ -s "$run_dir/backed_up" ]; then
-        run_rsync_backup -n "$run_dir/backed_up" "$run_dir/backup/" "$ROOT_SLASH" \
+        LC_ALL=C sort -u "$run_dir/backed_up" > "$TMP_DIR/backed_up_sorted"
+        run_rsync_backup -n "$TMP_DIR/backed_up_sorted" "$run_dir/backup/" "$ROOT_SLASH" \
             > "$TMP_DIR/restore_changes"
         print_preview_diffs "$TMP_DIR/restore_changes" "$run_dir/backup"
     fi
     while IFS= read -r rel; do
         [ -n "$rel" ] || continue
-        if [ -e "$ROOT_PREFIX/$rel" ] || [ -L "$ROOT_PREFIX/$rel" ]; then
+        if path_exists "$ROOT_PREFIX/$rel"; then
             printf 'cinch: %s: would remove %s\n' "$HOST" "$rel"
         fi
     done < "$TMP_DIR/created_files"
@@ -561,6 +923,29 @@ preview_rollback() {
         fi
     done
     run_hooks "$run_dir/changes" 1 "$hook_base" "$batch"
+}
+
+collect_rollback_created() {
+    run_dir=$1
+    : > "$TMP_DIR/created_files"
+    : > "$TMP_DIR/created_dirs"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        code=${line%% *}
+        rest=${line#* }
+        case "$code" in
+            ??+++++++++)
+                extract_rel "$code" "$rest"
+                case "$code" in
+                    '<d'*|'>d'*|[ch.*]d*) printf '%s\n' "$EXTRACTED_REL" >> "$TMP_DIR/created_dirs" ;;
+                    *)                    printf '%s\n' "$EXTRACTED_REL" >> "$TMP_DIR/created_files" ;;
+                esac
+                ;;
+        esac
+    done < "$run_dir/changes"
+    if [ -s "$run_dir/restored_created" ]; then
+        cat "$run_dir/restored_created" >> "$TMP_DIR/created_files"
+    fi
 }
 
 do_rollback() {
@@ -575,22 +960,7 @@ do_rollback() {
         hook_base=$STAGE
     fi
 
-    : > "$TMP_DIR/created_files"
-    : > "$TMP_DIR/created_dirs"
-    while IFS= read -r line; do
-        [ -n "$line" ] || continue
-        code=${line%% *}
-        rest=${line#* }
-        case "$code" in
-            ??+++++++++)
-                extract_rel "$code" "$rest"
-                case "$code" in
-                    ?d*) printf '%s\n' "$EXTRACTED_REL" >> "$TMP_DIR/created_dirs" ;;
-                    *)   printf '%s\n' "$EXTRACTED_REL" >> "$TMP_DIR/created_files" ;;
-                esac
-                ;;
-        esac
-    done < "$run_dir/changes"
+    collect_rollback_created "$run_dir"
 
     if [ "$dryrun" -eq 1 ]; then
         preview_rollback "$run_dir" "$hook_base" "$BATCH"
@@ -607,7 +977,9 @@ do_rollback() {
 
     printf 'cinch: %s: rolling back %s\n' "$HOST" "$SELECTED_RUN"
     if [ -s "$run_dir/backed_up" ]; then
-        run_rsync_backup "" "$run_dir/backed_up" "$run_dir/backup/" "$ROOT_SLASH"
+        LC_ALL=C sort -u "$run_dir/backed_up" > "$TMP_DIR/backed_up_sorted"
+        ensure_parent_dirs "$ROOT_PREFIX" "$TMP_DIR/backed_up_sorted"
+        run_rsync_backup "" "$TMP_DIR/backed_up_sorted" "$run_dir/backup/" "$ROOT_SLASH"
     fi
 
     while IFS= read -r rel; do
@@ -620,6 +992,7 @@ do_rollback() {
         rmdir -- "$ROOT_PREFIX/$rel" 2>/dev/null || true
     done
 
+    rollback_orig_state "$run_dir"
     date -u +%Y%m%dT%H%M%SZ > "$run_dir/rolled_back"
     run_hooks "$run_dir/changes" 0 "$hook_base" 1
 }

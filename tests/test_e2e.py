@@ -1500,6 +1500,410 @@ class CinchE2ETest(unittest.TestCase):
                 res = self.run_cinch(["-n", "runs"], check=False)
                 self.assertNotEqual(res.returncode, 0, f"expected failure for: {body}")
 
+    def test_managed_file_rename_and_removal(self):
+        """renaming or removing a cinch-created file cleans it up, prunes empty dirs, triggers hooks, and rolls back."""
+        log = self.tmp / "rename.log"
+        (self.root / "var/lib").mkdir(parents=True)
+        (self.root / "etc").mkdir(mode=0o755)
+        write_text(self.repo / "common/overlay/etc/old.cfg", "old-body\n")
+        write_text(self.repo / "common/overlay/etc/nested/sub/only.cfg", "only\n")
+        write_text(self.repo / "common/overlay/etc/keepdir/gone.cfg", "gone\n")
+        write_text(
+            self.repo / "common/toolbox/on-cfg",
+            f"#!/bin/sh\nprintf 'DRY=%s CHANGED=%s\\n' \"$CINCH_DRYRUN\" \"$(printf '%s' \"$CHANGED\" | tr '\\n' ',')\" >> '{log}'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/*.cfg on-cfg\n")
+
+        self.run_cinch(["-y", "push"])
+        self.assertEqual((self.root / "etc/old.cfg").read_text(), "old-body\n")
+        self.assertEqual((self.root / "etc/nested/sub/only.cfg").read_text(), "only\n")
+        # add an untracked file inside keepdir so pruning leaves keepdir alone
+        write_text(self.root / "etc/keepdir/untracked", "stay\n")
+
+        # rename old.cfg -> new.cfg and drop nested/sub/only.cfg + keepdir/gone.cfg
+        (self.repo / "common/overlay/etc/old.cfg").unlink()
+        write_text(self.repo / "common/overlay/etc/new.cfg", "new-body\n")
+        (self.repo / "common/overlay/etc/nested/sub/only.cfg").unlink()
+        (self.repo / "common/overlay/etc/nested/sub").rmdir()
+        (self.repo / "common/overlay/etc/nested").rmdir()
+        (self.repo / "common/overlay/etc/keepdir/gone.cfg").unlink()
+        (self.repo / "common/overlay/etc/keepdir").rmdir()
+
+        # dry-run preview shows removals and additions, runs dry-run hook, leaves root untouched
+        log.unlink()
+        before = snapshot_tree(self.root, ignore_prefix=STATE_REL)
+        prev = self.run_cinch(["-n", "push"])
+        self.assertEqual(before, snapshot_tree(self.root, ignore_prefix=STATE_REL))
+        self.assertIn("would remove etc/old.cfg", prev.stdout)
+        self.assertIn("-old-body", prev.stdout)
+        self.assertIn("etc/new.cfg", prev.stdout)
+        self.assertIn("+new-body", prev.stdout)
+        self.assertIn("would remove etc/nested/sub/only.cfg", prev.stdout)
+        hook_line = log.read_text().strip()
+        self.assertIn("DRY=1", hook_line)
+        self.assertIn("etc/old.cfg", hook_line)
+        self.assertIn("etc/new.cfg", hook_line)
+
+        # interactive push declined leaves root and cached stage untouched
+        declined = self.run_cinch(["push"], stdin_text="n\n", check=False)
+        self.assertNotEqual(declined.returncode, 0)
+        self.assertEqual(before, snapshot_tree(self.root, ignore_prefix=STATE_REL))
+
+        # live push removes old files, prunes empty created dirs, installs new.cfg, runs hook
+        log.unlink()
+        live = self.run_cinch(["-y", "push"])
+        self.assertIn("removed etc/old.cfg", live.stdout)
+        self.assertFalse((self.root / "etc/old.cfg").exists())
+        self.assertEqual((self.root / "etc/new.cfg").read_text(), "new-body\n")
+        self.assertFalse((self.root / "etc/nested/sub/only.cfg").exists())
+        self.assertFalse((self.root / "etc/nested/sub").exists())
+        self.assertFalse((self.root / "etc/nested").exists())
+        self.assertTrue((self.root / "etc").is_dir())
+        self.assertFalse((self.root / "etc/keepdir/gone.cfg").exists())
+        self.assertEqual((self.root / "etc/keepdir/untracked").read_text(), "stay\n")
+        live_hook = log.read_text().strip()
+        self.assertIn("DRY=0", live_hook)
+        self.assertIn("etc/old.cfg", live_hook)
+        self.assertIn("etc/new.cfg", live_hook)
+
+        # second push is a clean no-op
+        runs_before = len(self.run_cinch(["runs"]).stdout.strip().splitlines())
+        noop = self.run_cinch(["-y", "push"])
+        self.assertEqual(noop.stdout.strip(), "")
+        self.assertEqual(len(self.run_cinch(["runs"]).stdout.strip().splitlines()), runs_before)
+
+        # rollback restores old files and pruned dirs, removes new.cfg, and runs hook
+        log.unlink()
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual((self.root / "etc/old.cfg").read_text(), "old-body\n")
+        self.assertEqual((self.root / "etc/nested/sub/only.cfg").read_text(), "only\n")
+        self.assertEqual((self.root / "etc/keepdir/gone.cfg").read_text(), "gone\n")
+        self.assertFalse((self.root / "etc/new.cfg").exists())
+        self.assertIn("etc/old.cfg", log.read_text())
+        self.assertIn("etc/new.cfg", log.read_text())
+
+        # re-pushing after rollback cleanly re-applies the rename and removals
+        self.run_cinch(["-y", "push"])
+        self.assertFalse((self.root / "etc/old.cfg").exists())
+        self.assertFalse((self.root / "etc/nested").exists())
+        self.assertEqual((self.root / "etc/new.cfg").read_text(), "new-body\n")
+
+    def test_unmanage_restores_pre_cinch_original(self):
+        """dropping an overlay file that overwrote an existing host file restores the pre-cinch original."""
+        log = self.tmp / "restore.log"
+        (self.root / "var/lib").mkdir(parents=True)
+        distro = self.root / "etc/distro.conf"
+        write_text(distro, "orig\n", 0o644)
+        os.chown(distro, self.other.pw_uid, self.other.pw_gid)
+        priv = self.root / "etc/priv-distro.conf"
+        write_text(priv, "priv-orig\n", 0o640)
+        os.chown(priv, self.other.pw_uid, self.other.pw_gid)
+        orig_link = self.root / "etc/orig.link"
+        os.symlink("target-a", orig_link)
+
+        write_text(self.repo / "common/overlay/etc/distro.conf", "v1\n")
+        write_text(self.repo / "common/overlay/etc/priv-distro.conf", "priv-v1\n")
+        write_text(self.repo / "common/overlay/etc/orig.link", "replaced\n")
+        write_text(
+            self.repo / "common/toolbox/on-restore",
+            f"#!/bin/sh\nprintf 'DRY=%s CHANGED=%s\\n' \"$CINCH_DRYRUN\" \"$(printf '%s' \"$CHANGED\" | tr '\\n' ',')\" >> '{log}'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/* on-restore\n")
+
+        self.run_cinch(["-y", "push"])
+        self.assertEqual(distro.read_text(), "v1\n")
+        self.assertEqual(priv.read_text(), "priv-v1\n")
+        self.assertFalse(orig_link.is_symlink())
+        self.assertEqual(orig_link.read_text(), "replaced\n")
+
+        # second update must not overwrite the saved pre-cinch baseline in orig/
+        write_text(self.repo / "common/overlay/etc/distro.conf", "v2\n")
+        self.run_cinch(["-y", "push"])
+        self.assertEqual(distro.read_text(), "v2\n")
+        self.assertEqual(
+            (self.root / STATE_REL / "orig/files/etc/distro.conf").read_text(),
+            "orig\n",
+        )
+
+        # remove all from overlay (leaving overlay completely empty)
+        (self.repo / "common/overlay/etc/distro.conf").unlink()
+        (self.repo / "common/overlay/etc/priv-distro.conf").unlink()
+        (self.repo / "common/overlay/etc/orig.link").unlink()
+        (self.repo / "common/overlay/etc").rmdir()
+        (self.repo / "common/overlay").rmdir()
+
+        # dry run shows restore and diff without mutating root; 0640 file skips diff
+        log.unlink()
+        before = snapshot_tree(self.root, ignore_prefix=STATE_REL)
+        prev = self.run_cinch(["-n", "push"])
+        self.assertEqual(before, snapshot_tree(self.root, ignore_prefix=STATE_REL))
+        self.assertIn("would restore etc/distro.conf", prev.stdout)
+        self.assertIn("-v2", prev.stdout)
+        self.assertIn("+orig", prev.stdout)
+        self.assertIn("would restore etc/priv-distro.conf", prev.stdout)
+        self.assertIn("diff skipped for private file etc/priv-distro.conf", prev.stdout)
+        self.assertNotIn("priv-orig", prev.stdout)
+        self.assertIn("would restore etc/orig.link", prev.stdout)
+        self.assertIn("DRY=1", log.read_text())
+        self.assertIn("etc/distro.conf", log.read_text())
+
+        # live push restores exact pre-cinch content, mode, owner, and symlink
+        log.unlink()
+        live = self.run_cinch(["-y", "push"])
+        self.assertIn("restored etc/distro.conf", live.stdout)
+        self.assertIn("restored etc/priv-distro.conf", live.stdout)
+        self.assertIn("restored etc/orig.link", live.stdout)
+        self.assertEqual(distro.read_text(), "orig\n")
+        st = os.lstat(distro)
+        self.assertEqual((st.st_uid, st.st_gid), (self.other.pw_uid, self.other.pw_gid))
+        self.assertEqual(file_mode(distro), 0o644)
+        self.assertEqual(priv.read_text(), "priv-orig\n")
+        self.assertEqual(file_mode(priv), 0o640)
+        self.assertTrue(orig_link.is_symlink())
+        self.assertEqual(os.readlink(orig_link), "target-a")
+        self.assertIn("DRY=0", log.read_text())
+        self.assertIn("etc/distro.conf", log.read_text())
+
+        # second push is a clean no-op
+        noop = self.run_cinch(["-y", "push"])
+        self.assertEqual(noop.stdout.strip(), "")
+
+        # rollback puts v2 and replaced back, and a subsequent push restores originals again
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual(distro.read_text(), "v2\n")
+        self.assertEqual(priv.read_text(), "priv-v1\n")
+        self.assertFalse(orig_link.is_symlink())
+        self.assertEqual(orig_link.read_text(), "replaced\n")
+
+        self.run_cinch(["-y", "push"])
+        self.assertEqual(distro.read_text(), "orig\n")
+        self.assertEqual(file_mode(distro), 0o644)
+        self.assertEqual(file_mode(priv), 0o640)
+        self.assertTrue(orig_link.is_symlink())
+        self.assertEqual(os.readlink(orig_link), "target-a")
+
+    def test_diverted_files_layer_precedence_and_undivert(self):
+        """per-layer diverted removes host files, respects layer precedence, rolls back, and restores on un-divert."""
+        log = self.tmp / "divert.log"
+        (self.root / "var/lib").mkdir(parents=True)
+        write_text(self.root / "etc/unwanted.conf", "distro-default\n", 0o644)
+        write_text(self.root / "etc/reclaimed.conf", "orig2\n", 0o644)
+        write_text(self.root / "etc/override-divert.conf", "orig3\n", 0o644)
+
+        write_text(
+            self.repo / "common/diverted",
+            (
+                "# files to divert\n"
+                "\n"
+                "etc/unwanted.conf\n"
+                "etc/reclaimed.conf\n"
+                "etc/already-gone.conf\n"
+            ),
+        )
+        write_text(self.repo / "common/overlay/etc/override-divert.conf", "common-val\n")
+        # later layer overlay beats earlier layer diverted; later layer diverted beats earlier layer overlay
+        write_text(self.repo / "hosts/alpha/overlay/etc/reclaimed.conf", "host-wins\n")
+        write_text(self.repo / "hosts/alpha/diverted", "etc/override-divert.conf\n")
+        write_text(
+            self.repo / "common/toolbox/on-divert",
+            f"#!/bin/sh\nprintf 'DRY=%s CHANGED=%s\\n' \"$CINCH_DRYRUN\" \"$(printf '%s' \"$CHANGED\" | tr '\\n' ',')\" >> '{log}'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/*.conf on-divert\n")
+
+        # dry-run preview
+        before = snapshot_tree(self.root, ignore_prefix=STATE_REL)
+        prev = self.run_cinch(["-n", "push"])
+        self.assertEqual(before, snapshot_tree(self.root, ignore_prefix=STATE_REL))
+        self.assertIn("would divert etc/unwanted.conf", prev.stdout)
+        self.assertIn("-distro-default", prev.stdout)
+        self.assertIn("would divert etc/override-divert.conf", prev.stdout)
+        self.assertNotIn("already-gone.conf", prev.stdout)
+        self.assertIn("etc/reclaimed.conf", prev.stdout)
+        self.assertIn("+host-wins", prev.stdout)
+        self.assertIn("etc/unwanted.conf", log.read_text())
+
+        # live push diverts unwanted + override-divert, installs reclaimed
+        log.unlink()
+        live = self.run_cinch(["-y", "push"])
+        self.assertIn("diverted etc/unwanted.conf", live.stdout)
+        self.assertIn("diverted etc/override-divert.conf", live.stdout)
+        self.assertFalse((self.root / "etc/unwanted.conf").exists())
+        self.assertFalse((self.root / "etc/override-divert.conf").exists())
+        self.assertEqual((self.root / "etc/reclaimed.conf").read_text(), "host-wins\n")
+        self.assertEqual(
+            (self.root / STATE_REL / "orig/files/etc/unwanted.conf").read_text(),
+            "distro-default\n",
+        )
+        self.assertIn("DRY=0", log.read_text())
+        self.assertIn("etc/unwanted.conf", log.read_text())
+
+        # idempotent second push
+        noop = self.run_cinch(["-y", "push"])
+        self.assertEqual(noop.stdout.strip(), "")
+
+        # rollback restores diverted and replaced files
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual((self.root / "etc/unwanted.conf").read_text(), "distro-default\n")
+        self.assertEqual((self.root / "etc/override-divert.conf").read_text(), "orig3\n")
+        self.assertEqual((self.root / "etc/reclaimed.conf").read_text(), "orig2\n")
+
+        # re-push diverts again
+        self.run_cinch(["-y", "push"])
+        self.assertFalse((self.root / "etc/unwanted.conf").exists())
+        self.assertFalse((self.root / "etc/override-divert.conf").exists())
+
+        # un-divert etc/unwanted.conf -> next push restores the original file from orig/
+        write_text(
+            self.repo / "common/diverted",
+            "etc/reclaimed.conf\netc/already-gone.conf\n",
+        )
+        undiv_prev = self.run_cinch(["-n", "push"])
+        self.assertIn("would restore etc/unwanted.conf", undiv_prev.stdout)
+        self.assertIn("+distro-default", undiv_prev.stdout)
+        self.assertFalse((self.root / "etc/unwanted.conf").exists())
+
+        undiv = self.run_cinch(["-y", "push"])
+        self.assertIn("restored etc/unwanted.conf", undiv.stdout)
+        self.assertEqual((self.root / "etc/unwanted.conf").read_text(), "distro-default\n")
+
+        # rollback of un-divert removes etc/unwanted.conf again, and re-push restores it again
+        self.run_cinch(["-y", "rollback"])
+        self.assertFalse((self.root / "etc/unwanted.conf").exists())
+        self.run_cinch(["-y", "push"])
+        self.assertEqual((self.root / "etc/unwanted.conf").read_text(), "distro-default\n")
+
+    def test_diverted_private_diffs_validation_and_busybox(self):
+        """private diffs are redacted on divert/restore, bad diverted paths fail, and busybox sh works."""
+        (self.root / "var/lib").mkdir(parents=True)
+        write_text(self.root / "etc/secret.key", "SUPER_SECRET\n", 0o600)
+        write_text(self.repo / "common/diverted", "etc/secret.key\n")
+
+        prev = self.run_cinch(["-n", "push"])
+        self.assertIn("would divert etc/secret.key", prev.stdout)
+        self.assertIn("diff skipped for private file etc/secret.key", prev.stdout)
+        self.assertNotIn("SUPER_SECRET", prev.stdout)
+
+        self.run_cinch(["-y", "push"])
+        self.assertFalse((self.root / "etc/secret.key").exists())
+
+        # un-divert preview must also skip diff for private original file
+        write_text(self.repo / "common/diverted", "")
+        restore_prev = self.run_cinch(["-n", "push"])
+        self.assertIn("would restore etc/secret.key", restore_prev.stdout)
+        self.assertIn("diff skipped for private file etc/secret.key", restore_prev.stdout)
+        self.assertNotIn("SUPER_SECRET", restore_prev.stdout)
+
+        self.run_cinch(["-y", "push"])
+        self.assertEqual((self.root / "etc/secret.key").read_text(), "SUPER_SECRET\n")
+        self.assertEqual(file_mode(self.root / "etc/secret.key"), 0o600)
+
+        # invalid diverted paths and same-layer conflict fail at stage time
+        for bad in ("/etc/abs\n", "../escape\n", "etc//double\n", "etc/trail/\n", "etc/./dot\n"):
+            with self.subTest(bad=bad.strip()):
+                write_text(self.repo / "common/diverted", bad)
+                res = self.run_cinch(["-n", "push"], check=False)
+                self.assertNotEqual(res.returncode, 0, f"expected failure for {bad!r}")
+
+        write_text(self.repo / "common/overlay/etc/both.conf", "x\n")
+        write_text(self.repo / "common/diverted", "etc/both.conf\n")
+        same_layer = self.run_cinch(["-n", "push"], check=False)
+        self.assertNotEqual(same_layer.returncode, 0)
+        (self.repo / "common/overlay/etc/both.conf").unlink()
+
+        # diverting an existing directory on host is refused safely
+        (self.root / "etc/realdir").mkdir(parents=True)
+        write_text(self.root / "etc/realdir/keep", "safe\n")
+        write_text(self.repo / "common/diverted", "etc/realdir\n")
+        dir_div = self.run_cinch(["-y", "push"], check=False)
+        self.assertNotEqual(dir_div.returncode, 0)
+        self.assertEqual((self.root / "etc/realdir/keep").read_text(), "safe\n")
+        write_text(self.repo / "common/diverted", "")
+
+        # verify divert + rename + restore under busybox sh when installed
+        busybox = shutil.which("busybox")
+        if busybox:
+            sh_dir = self.tmp / "bb-div-bin"
+            sh_dir.mkdir()
+            os.symlink(busybox, sh_dir / "sh")
+            bb_env = {"PATH": f"{sh_dir}:{os.environ['PATH']}"}
+            write_text(self.root / "etc/bb-div.conf", "bb-orig\n", 0o644)
+            write_text(self.repo / "common/diverted", "etc/bb-div.conf\n")
+            write_text(self.repo / "common/overlay/etc/bb-a.conf", "a\n")
+            self.run_cinch(["-y", "push"], extra_env=bb_env)
+            self.assertFalse((self.root / "etc/bb-div.conf").exists())
+            self.assertEqual((self.root / "etc/bb-a.conf").read_text(), "a\n")
+
+            (self.repo / "common/overlay/etc/bb-a.conf").unlink()
+            write_text(self.repo / "common/overlay/etc/bb-b.conf", "b\n")
+            write_text(self.repo / "common/diverted", "")
+            self.run_cinch(["-y", "push"], extra_env=bb_env)
+            self.assertFalse((self.root / "etc/bb-a.conf").exists())
+            self.assertEqual((self.root / "etc/bb-b.conf").read_text(), "b\n")
+            self.assertEqual((self.root / "etc/bb-div.conf").read_text(), "bb-orig\n")
+
+    def test_legacy_stage_upgrade_cleanup(self):
+        """hosts previously pushed before manifest/orig existed still clean up renamed or deleted files."""
+        log = self.tmp / "legacy.log"
+        # simulate a host previously pushed by older cinch: stage/files/ exists, no manifest, no orig/
+        legacy_stage = self.root / STATE_REL / "stage"
+        write_text(legacy_stage / "files/etc/default/grub.d/dropbear.cfg", "old-dropbear\n")
+        write_text(legacy_stage / "files/etc/default/grub.d/nvme.cfg", "old-nvme\n")
+        write_text(legacy_stage / "files/etc/keep.conf", "keep\n")
+        write_text(self.root / "etc/default/grub.d/dropbear.cfg", "old-dropbear\n")
+        write_text(self.root / "etc/default/grub.d/nvme.cfg", "old-nvme\n")
+        write_text(self.root / "etc/keep.conf", "keep\n")
+
+        # new repo config renames the grub.d files and keeps etc/keep.conf unchanged
+        write_text(self.repo / "common/overlay/etc/default/grub.d/10-dropbear.cfg", "new-dropbear\n")
+        write_text(self.repo / "common/overlay/etc/default/grub.d/20-nvme.cfg", "new-nvme\n")
+        write_text(self.repo / "common/overlay/etc/keep.conf", "keep\n")
+        write_text(
+            self.repo / "common/toolbox/apply-grub",
+            f"#!/bin/sh\nprintf 'DRY=%s CHANGED=%s\\n' \"$CINCH_DRYRUN\" \"$(printf '%s' \"$CHANGED\" | tr '\\n' ',')\" >> '{log}'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/default/grub.d/* apply-grub\n")
+
+        # preview shows removals and additions without modifying root or legacy stage
+        before = snapshot_tree(self.root, ignore_prefix=STATE_REL)
+        prev = self.run_cinch(["-n", "push"])
+        self.assertEqual(before, snapshot_tree(self.root, ignore_prefix=STATE_REL))
+        self.assertIn("would remove etc/default/grub.d/dropbear.cfg", prev.stdout)
+        self.assertIn("would remove etc/default/grub.d/nvme.cfg", prev.stdout)
+        self.assertIn("etc/default/grub.d/10-dropbear.cfg", prev.stdout)
+        self.assertIn("etc/default/grub.d/20-nvme.cfg", prev.stdout)
+        self.assertIn("etc/default/grub.d/dropbear.cfg", log.read_text())
+
+        # live push removes old un-prefixed files, installs new prefixed files, leaves etc/keep.conf
+        log.unlink()
+        self.run_cinch(["-y", "push"])
+        self.assertFalse((self.root / "etc/default/grub.d/dropbear.cfg").exists())
+        self.assertFalse((self.root / "etc/default/grub.d/nvme.cfg").exists())
+        self.assertEqual(
+            (self.root / "etc/default/grub.d/10-dropbear.cfg").read_text(), "new-dropbear\n"
+        )
+        self.assertEqual(
+            (self.root / "etc/default/grub.d/20-nvme.cfg").read_text(), "new-nvme\n"
+        )
+        self.assertEqual((self.root / "etc/keep.conf").read_text(), "keep\n")
+        self.assertIn("DRY=0", log.read_text())
+
+        # rollback restores the legacy files and removes the new ones; re-push applies cleanly again
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual(
+            (self.root / "etc/default/grub.d/dropbear.cfg").read_text(), "old-dropbear\n"
+        )
+        self.assertFalse((self.root / "etc/default/grub.d/10-dropbear.cfg").exists())
+
+        self.run_cinch(["-y", "push"])
+        self.assertFalse((self.root / "etc/default/grub.d/dropbear.cfg").exists())
+        self.assertEqual(
+            (self.root / "etc/default/grub.d/10-dropbear.cfg").read_text(), "new-dropbear\n"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
