@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::ignore::{parse_config_rule, IgnoreRule};
 use crate::transport::normalize_root;
 
 const CONF_FILE: &str = "cinch.toml";
@@ -35,6 +36,10 @@ pub struct Config {
     pub state: String,
     pub host_states: BTreeMap<String, String>,
     pub keep_runs: usize,
+    pub ignore: Vec<IgnoreRule>,
+    pub host_ignores: BTreeMap<String, Vec<IgnoreRule>>,
+    pub gitignore: bool,
+    pub host_gitignores: BTreeMap<String, bool>,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +55,10 @@ struct RawConfig {
     state: Option<String>,
     keep_runs: Option<usize>,
     #[serde(default)]
+    ignore: Vec<String>,
+    #[serde(default)]
+    gitignore: bool,
+    #[serde(default)]
     host: BTreeMap<String, RawHostConfig>,
 }
 
@@ -60,6 +69,8 @@ struct RawHostConfig {
     layers: Option<Vec<String>>,
     root: Option<String>,
     state: Option<String>,
+    ignore: Option<Vec<String>>,
+    gitignore: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +120,22 @@ impl Config {
             .or(self.default.as_ref())
             .map(Vec::as_slice)
     }
+
+    /// resolve configured ignore rules for a host.
+    pub fn ignore_for(&self, host: &str) -> &[IgnoreRule] {
+        self.host_ignores
+            .get(host)
+            .map(Vec::as_slice)
+            .unwrap_or(&self.ignore)
+    }
+
+    /// resolve whether `.gitignore` following is enabled for a host.
+    pub fn gitignore_for(&self, host: &str) -> bool {
+        self.host_gitignores
+            .get(host)
+            .copied()
+            .unwrap_or(self.gitignore)
+    }
 }
 
 fn parse_config(text: &str, path: &Path) -> Result<Config, String> {
@@ -133,6 +160,7 @@ fn parse_config(text: &str, path: &Path) -> Result<Config, String> {
         Some(s) => parse_state_path(&s, path)?,
         None => DEFAULT_STATE.to_string(),
     };
+    let ignore = parse_ignore_list(&raw.ignore, path)?;
     let mut cfg = Config {
         hosts: raw.hosts,
         default,
@@ -147,6 +175,10 @@ fn parse_config(text: &str, path: &Path) -> Result<Config, String> {
         state,
         host_states: BTreeMap::new(),
         keep_runs: raw.keep_runs.unwrap_or(DEFAULT_KEEP_RUNS),
+        ignore,
+        host_ignores: BTreeMap::new(),
+        gitignore: raw.gitignore,
+        host_gitignores: BTreeMap::new(),
     };
     for (host, hc) in raw.host {
         apply_host_config(&mut cfg, host, hc, path)?;
@@ -174,9 +206,23 @@ fn apply_host_config(
     }
     if let Some(state) = hc.state {
         cfg.host_states
-            .insert(host, parse_state_path(&state, path)?);
+            .insert(host.clone(), parse_state_path(&state, path)?);
+    }
+    if let Some(ignore) = hc.ignore {
+        cfg.host_ignores
+            .insert(host.clone(), parse_ignore_list(&ignore, path)?);
+    }
+    if let Some(gitignore) = hc.gitignore {
+        cfg.host_gitignores.insert(host, gitignore);
     }
     Ok(())
+}
+
+fn parse_ignore_list(patterns: &[String], path: &Path) -> Result<Vec<IgnoreRule>, String> {
+    patterns
+        .iter()
+        .map(|pat| parse_config_rule(pat).map_err(|e| format!("{}: {e}", path.display())))
+        .collect()
 }
 
 fn parse_state_path(val: &str, path: &Path) -> Result<String, String> {

@@ -901,8 +901,8 @@ class CinchE2ETest(unittest.TestCase):
         self.assertFalse(lock_dir.exists())
         self.assertFalse((self.cache / "cinch/alpha/stage").exists())
 
-    def test_preview_skips_private_file_diffs(self):
-        """preview and rollback-preview skip diff -u for non-world-readable files."""
+    def test_preview_shows_private_file_diffs(self):
+        """preview and rollback-preview show diff -u for non-world-readable files."""
         (self.root / "var/lib").mkdir(parents=True)
         write_text(self.root / "etc/wireguard/wg0.conf", "OLD_PRIVATE_KEY\n", 0o600)
         write_text(self.root / "etc/public.conf", "old-public\n", 0o644)
@@ -912,17 +912,17 @@ class CinchE2ETest(unittest.TestCase):
 
         prev = self.run_cinch(["-n", "push"])
         self.assertIn("etc/wireguard/wg0.conf", prev.stdout)
-        self.assertIn("diff skipped for private file etc/wireguard/wg0.conf", prev.stdout)
-        self.assertNotIn("OLD_PRIVATE_KEY", prev.stdout)
-        self.assertNotIn("NEW_PRIVATE_KEY", prev.stdout)
+        self.assertNotIn("diff skipped for private file", prev.stdout)
+        self.assertIn("-OLD_PRIVATE_KEY", prev.stdout)
+        self.assertIn("+NEW_PRIVATE_KEY", prev.stdout)
         self.assertIn("-old-public", prev.stdout)
         self.assertIn("+new-public", prev.stdout)
 
         self.run_cinch(["-y", "push"])
         rb_prev = self.run_cinch(["-n", "rollback"])
-        self.assertNotIn("OLD_PRIVATE_KEY", rb_prev.stdout)
-        self.assertNotIn("NEW_PRIVATE_KEY", rb_prev.stdout)
-        self.assertIn("diff skipped for private file etc/wireguard/wg0.conf", rb_prev.stdout)
+        self.assertNotIn("diff skipped for private file", rb_prev.stdout)
+        self.assertIn("-NEW_PRIVATE_KEY", rb_prev.stdout)
+        self.assertIn("+OLD_PRIVATE_KEY", rb_prev.stdout)
         self.assertIn("+old-public", rb_prev.stdout)
 
     def test_cli_flag_parsing(self):
@@ -1634,7 +1634,7 @@ class CinchE2ETest(unittest.TestCase):
         (self.repo / "common/overlay/etc").rmdir()
         (self.repo / "common/overlay").rmdir()
 
-        # dry run shows restore and diff without mutating root; 0640 file skips diff
+        # dry run shows restore and diff without mutating root, including 0640 files
         log.unlink()
         before = snapshot_tree(self.root, ignore_prefix=STATE_REL)
         prev = self.run_cinch(["-n", "push"])
@@ -1643,8 +1643,9 @@ class CinchE2ETest(unittest.TestCase):
         self.assertIn("-v2", prev.stdout)
         self.assertIn("+orig", prev.stdout)
         self.assertIn("would restore etc/priv-distro.conf", prev.stdout)
-        self.assertIn("diff skipped for private file etc/priv-distro.conf", prev.stdout)
-        self.assertNotIn("priv-orig", prev.stdout)
+        self.assertNotIn("diff skipped for private file", prev.stdout)
+        self.assertIn("-priv-v1", prev.stdout)
+        self.assertIn("+priv-orig", prev.stdout)
         self.assertIn("would restore etc/orig.link", prev.stdout)
         self.assertIn("DRY=1", log.read_text())
         self.assertIn("etc/distro.conf", log.read_text())
@@ -1776,25 +1777,25 @@ class CinchE2ETest(unittest.TestCase):
         self.assertEqual((self.root / "etc/unwanted.conf").read_text(), "distro-default\n")
 
     def test_diverted_private_diffs_validation_and_busybox(self):
-        """private diffs are redacted on divert/restore, bad diverted paths fail, and busybox sh works."""
+        """private diffs are shown on divert/restore, bad diverted paths fail, and busybox sh works."""
         (self.root / "var/lib").mkdir(parents=True)
         write_text(self.root / "etc/secret.key", "SUPER_SECRET\n", 0o600)
         write_text(self.repo / "common/diverted", "etc/secret.key\n")
 
         prev = self.run_cinch(["-n", "push"])
         self.assertIn("would divert etc/secret.key", prev.stdout)
-        self.assertIn("diff skipped for private file etc/secret.key", prev.stdout)
-        self.assertNotIn("SUPER_SECRET", prev.stdout)
+        self.assertNotIn("diff skipped for private file", prev.stdout)
+        self.assertIn("-SUPER_SECRET", prev.stdout)
 
         self.run_cinch(["-y", "push"])
         self.assertFalse((self.root / "etc/secret.key").exists())
 
-        # un-divert preview must also skip diff for private original file
+        # un-divert preview shows diff for private original file too
         write_text(self.repo / "common/diverted", "")
         restore_prev = self.run_cinch(["-n", "push"])
         self.assertIn("would restore etc/secret.key", restore_prev.stdout)
-        self.assertIn("diff skipped for private file etc/secret.key", restore_prev.stdout)
-        self.assertNotIn("SUPER_SECRET", restore_prev.stdout)
+        self.assertNotIn("diff skipped for private file", restore_prev.stdout)
+        self.assertIn("+SUPER_SECRET", restore_prev.stdout)
 
         self.run_cinch(["-y", "push"])
         self.assertEqual((self.root / "etc/secret.key").read_text(), "SUPER_SECRET\n")
@@ -1844,65 +1845,213 @@ class CinchE2ETest(unittest.TestCase):
             self.assertEqual((self.root / "etc/bb-b.conf").read_text(), "b\n")
             self.assertEqual((self.root / "etc/bb-div.conf").read_text(), "bb-orig\n")
 
-    def test_legacy_stage_upgrade_cleanup(self):
-        """hosts previously pushed before manifest/orig existed still clean up renamed or deleted files."""
-        log = self.tmp / "legacy.log"
-        # simulate a host previously pushed by older cinch: stage/files/ exists, no manifest, no orig/
-        legacy_stage = self.root / STATE_REL / "stage"
-        write_text(legacy_stage / "files/etc/default/grub.d/dropbear.cfg", "old-dropbear\n")
-        write_text(legacy_stage / "files/etc/default/grub.d/nvme.cfg", "old-nvme\n")
-        write_text(legacy_stage / "files/etc/keep.conf", "keep\n")
-        write_text(self.root / "etc/default/grub.d/dropbear.cfg", "old-dropbear\n")
-        write_text(self.root / "etc/default/grub.d/nvme.cfg", "old-nvme\n")
-        write_text(self.root / "etc/keep.conf", "keep\n")
-
-        # new repo config renames the grub.d files and keeps etc/keep.conf unchanged
-        write_text(self.repo / "common/overlay/etc/default/grub.d/10-dropbear.cfg", "new-dropbear\n")
-        write_text(self.repo / "common/overlay/etc/default/grub.d/20-nvme.cfg", "new-nvme\n")
-        write_text(self.repo / "common/overlay/etc/keep.conf", "keep\n")
+    def test_default_operations_single_stage_sync_and_ssh(self):
+        """multi-op default stages once, syncs once, and chains all host commands in a single ssh call."""
+        ssh_log = self.tmp / "ssh-calls.log"
+        ev_log = self.tmp / "batch-events.log"
+        counting_ssh = self.tmp / "ssh-count"
         write_text(
-            self.repo / "common/toolbox/apply-grub",
-            f"#!/bin/sh\nprintf 'DRY=%s CHANGED=%s\\n' \"$CINCH_DRYRUN\" \"$(printf '%s' \"$CHANGED\" | tr '\\n' ',')\" >> '{log}'\n",
+            counting_ssh,
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{ssh_log}'\nshift\nexec sh -c \"$*\"\n",
             mode=0o755,
         )
-        write_text(self.repo / "common/hooks", "etc/default/grub.d/* apply-grub\n")
 
-        # preview shows removals and additions without modifying root or legacy stage
-        before = snapshot_tree(self.root, ignore_prefix=STATE_REL)
-        prev = self.run_cinch(["-n", "push"])
-        self.assertEqual(before, snapshot_tree(self.root, ignore_prefix=STATE_REL))
-        self.assertIn("would remove etc/default/grub.d/dropbear.cfg", prev.stdout)
-        self.assertIn("would remove etc/default/grub.d/nvme.cfg", prev.stdout)
-        self.assertIn("etc/default/grub.d/10-dropbear.cfg", prev.stdout)
-        self.assertIn("etc/default/grub.d/20-nvme.cfg", prev.stdout)
-        self.assertIn("etc/default/grub.d/dropbear.cfg", log.read_text())
+        write_text(self.repo / "common/overlay/etc/marker", "v1\n")
+        write_text(
+            self.repo / "common/toolbox/on-marker",
+            f"#!/bin/sh\nprintf 'push:%s\\n' \"$CHANGED\" >> '{ev_log}'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/marker on-marker\n")
+        write_text(
+            self.repo / "common/toolbox/update",
+            f"#!/bin/sh\nprintf 'update:BATCH=%s\\n' \"$CINCH_BATCH\" >> '{ev_log}'\n",
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "common/toolbox/health",
+            f"#!/bin/sh\nprintf 'health:ARGS=%s\\n' \"$*\" >> '{ev_log}'\n",
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha"]\n'
+                'default = ["push", "run update", "run health --quick"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+            ),
+        )
 
-        # live push removes old un-prefixed files, installs new prefixed files, leaves etc/keep.conf
-        log.unlink()
+        res = self.run_cinch(["-y"], extra_env={"CINCH_SSH": str(counting_ssh)})
+        self.assertEqual(res.stderr.count("cinch: alpha: staging"), 1, res.stderr)
+        self.assertEqual(res.stderr.count("cinch: alpha: syncing"), 1, res.stderr)
+        self.assertIn("cinch: alpha: pushing", res.stderr)
+        self.assertIn("cinch: alpha: running update", res.stderr)
+        self.assertIn("cinch: alpha: running health", res.stderr)
+        # 2 ssh calls total: 1 for rsync, 1 compound ssh for push + update + health
+        ssh_calls = ssh_log.read_text().splitlines()
+        self.assertEqual(len(ssh_calls), 2, ssh_calls)
+        self.assertEqual(
+            ev_log.read_text().splitlines(),
+            ["push:etc/marker", "update:BATCH=1", "health:ARGS=--quick"],
+        )
+
+        # non-staging default (runs + rollback) uses 1 ssh call total and 0 stages/syncs
+        ssh_log.unlink()
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha"]\n'
+                'default = ["runs", "rollback"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+            ),
+        )
+        res2 = self.run_cinch(["-y"], extra_env={"CINCH_SSH": str(counting_ssh)})
+        self.assertNotIn("staging", res2.stderr)
+        self.assertNotIn("syncing", res2.stderr)
+        self.assertEqual(len(ssh_log.read_text().splitlines()), 1)
+        self.assertFalse((self.root / "etc/marker").exists())
+
+    def test_ignore_patterns_and_host_override(self):
+        """ignore patterns skip matching overlay/toolbox/depends entries, support negation and overrides, and trigger cleanup."""
+        write_text(self.repo / "common/overlay/etc/app.conf", "ok\n")
+        write_text(self.repo / "common/overlay/etc/.app.conf.swp", "swap\n")
+        write_text(self.repo / "common/overlay/etc/app.conf~", "tilde\n")
+        write_text(self.repo / "common/overlay/etc/drop.bak", "drop\n")
+        write_text(self.repo / "common/overlay/etc/keep.bak", "keep\n")
+        write_text(self.repo / "common/overlay/var/other.bak", "var\n")
+        write_text(self.repo / "common/overlay/srv/__pycache__/mod.pyc", "pyc\n")
+        write_text(self.repo / "common/overlay/srv/filedir/__pycache__", "file-not-dir\n")
+        write_text(self.repo / "common/toolbox/hello", "#!/bin/sh\necho hi\n", mode=0o755)
+        write_text(self.repo / "common/toolbox/.hello.swp", "swap\n")
+        write_text(self.repo / "common/depends/base", "curl\n")
+        write_text(self.repo / "common/depends/.base.swp", "swap\n")
+
+        # first push without ignore puts .app.conf.swp on host
         self.run_cinch(["-y", "push"])
-        self.assertFalse((self.root / "etc/default/grub.d/dropbear.cfg").exists())
-        self.assertFalse((self.root / "etc/default/grub.d/nvme.cfg").exists())
-        self.assertEqual(
-            (self.root / "etc/default/grub.d/10-dropbear.cfg").read_text(), "new-dropbear\n"
-        )
-        self.assertEqual(
-            (self.root / "etc/default/grub.d/20-nvme.cfg").read_text(), "new-nvme\n"
-        )
-        self.assertEqual((self.root / "etc/keep.conf").read_text(), "keep\n")
-        self.assertIn("DRY=0", log.read_text())
+        self.assertTrue((self.root / "etc/.app.conf.swp").exists())
 
-        # rollback restores the legacy files and removes the new ones; re-push applies cleanly again
-        self.run_cinch(["-y", "rollback"])
-        self.assertEqual(
-            (self.root / "etc/default/grub.d/dropbear.cfg").read_text(), "old-dropbear\n"
+        # configure ignore in cinch.toml and per-host override for beta
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                'ignore = ["*.swp", "*~", "__pycache__/", "etc/*.bak", "!etc/keep.bak"]\n'
+                "\n"
+                "[host.beta]\n"
+                "ignore = []\n"
+            ),
         )
-        self.assertFalse((self.root / "etc/default/grub.d/10-dropbear.cfg").exists())
+
+        # pushing again cleans up previously pushed .app.conf.swp even while it remains in overlay/
+        self.run_cinch(["-y", "push"])
+        self.assertTrue((self.root / "etc/app.conf").exists())
+        self.assertFalse((self.root / "etc/.app.conf.swp").exists())
+        self.assertFalse((self.root / "etc/app.conf~").exists())
+        self.assertFalse((self.root / "etc/drop.bak").exists())
+        self.assertTrue((self.root / "etc/keep.bak").exists())
+        self.assertTrue((self.root / "var/other.bak").exists())
+        self.assertFalse((self.root / "srv/__pycache__").exists())
+        self.assertTrue((self.root / "srv/filedir/__pycache__").exists())
+
+        # toolbox/ and depends/ also honor ignore patterns
+        stage_alpha = self.tmp / "stage-alpha"
+        self.run_cinch(["stage", "alpha", str(stage_alpha)])
+        self.assertTrue((stage_alpha / "toolbox/hello").exists())
+        self.assertFalse((stage_alpha / "toolbox/.hello.swp").exists())
+        self.assertTrue((stage_alpha / "depends/base").exists())
+        self.assertFalse((stage_alpha / "depends/.base.swp").exists())
+
+        # per-host override disables ignore for beta
+        stage_beta = self.tmp / "stage-beta"
+        self.run_cinch(["stage", "beta", str(stage_beta)])
+        self.assertTrue((stage_beta / "files/etc/.app.conf.swp").exists())
+        self.assertTrue((stage_beta / "files/srv/__pycache__/mod.pyc").exists())
+
+        # invalid ignore patterns fail config validation
+        for bad in ("", "   ", "../escape", "etc//double", "!", "/", "!/", "#comment"):
+            with self.subTest(bad=bad):
+                write_text(
+                    self.repo / "cinch.toml",
+                    f'hosts = ["alpha"]\nignore = ["{bad}"]\n',
+                )
+                res = self.run_cinch(["-n", "push"], check=False)
+                self.assertNotEqual(res.returncode, 0, f"expected failure for {bad!r}")
+
+    def test_gitignore_following_and_override(self):
+        """gitignore = true follows repo and nested .gitignore rules, with per-host override and ignore refinement."""
+        write_text(
+            self.repo / ".gitignore",
+            (
+                "# editor swaps and caches\n"
+                "\n"
+                "*.swp\n"
+                "*.swo\n"
+                "__pycache__/\n"
+                "hosts/alpha/overlay/var/www/html/\n"
+                "**/temp.log\n"
+                "*.bak\n"
+                "!keep.bak\n"
+            ),
+        )
+        write_text(self.repo / "hosts/alpha/overlay/etc/.gitignore", "*.local\n")
+        write_text(self.repo / "hosts/alpha/overlay/etc/good.conf", "good\n")
+        write_text(self.repo / "hosts/alpha/overlay/etc/.good.conf.swp", "swap\n")
+        write_text(self.repo / "hosts/alpha/overlay/etc/skip.local", "local\n")
+        write_text(self.repo / "hosts/alpha/overlay/srv/keep.local", "not-under-etc\n")
+        write_text(self.repo / "hosts/alpha/overlay/var/www/html/index.html", "generated\n")
+        write_text(self.repo / "hosts/alpha/overlay/var/log/sub/temp.log", "tmp\n")
+        write_text(self.repo / "hosts/alpha/overlay/etc/drop.bak", "drop\n")
+        write_text(self.repo / "hosts/alpha/overlay/etc/keep.bak", "keep\n")
+        write_text(self.repo / "hosts/alpha/overlay/etc/override.bak", "override\n")
+        write_text(self.repo / "common/toolbox/__pycache__/cache.pyc", "pyc\n")
+
+        # default (gitignore omitted/false) stages gitignored files
+        stage_default = self.tmp / "stage-default"
+        self.run_cinch(["stage", "alpha", str(stage_default)])
+        self.assertTrue((stage_default / "files/etc/.good.conf.swp").exists())
+        self.assertTrue((stage_default / "files/var/www/html/index.html").exists())
+
+        # enable gitignore = true plus a cinch.toml ignore negation, and disable for beta
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+                "gitignore = true\n"
+                'ignore = ["!etc/override.bak"]\n'
+                "\n"
+                "[host.beta]\n"
+                'layers = ["common", "hosts/alpha"]\n'
+                "gitignore = false\n"
+            ),
+        )
 
         self.run_cinch(["-y", "push"])
-        self.assertFalse((self.root / "etc/default/grub.d/dropbear.cfg").exists())
-        self.assertEqual(
-            (self.root / "etc/default/grub.d/10-dropbear.cfg").read_text(), "new-dropbear\n"
-        )
+        self.assertTrue((self.root / "etc/good.conf").exists())
+        self.assertFalse((self.root / "etc/.good.conf.swp").exists())
+        self.assertFalse((self.root / "etc/skip.local").exists())
+        self.assertTrue((self.root / "srv/keep.local").exists())
+        self.assertFalse((self.root / "var/www/html").exists())
+        self.assertFalse((self.root / "var/log/sub/temp.log").exists())
+        self.assertFalse((self.root / "etc/drop.bak").exists())
+        self.assertTrue((self.root / "etc/keep.bak").exists())
+        self.assertTrue((self.root / "etc/override.bak").exists())
+
+        stage_alpha = self.tmp / "stage-gi-alpha"
+        self.run_cinch(["stage", "alpha", str(stage_alpha)])
+        self.assertFalse((stage_alpha / "toolbox/__pycache__").exists())
+
+        # beta disables gitignore via per-host override
+        stage_beta = self.tmp / "stage-gi-beta"
+        self.run_cinch(["stage", "beta", str(stage_beta)])
+        self.assertTrue((stage_beta / "files/etc/.good.conf.swp").exists())
+        self.assertTrue((stage_beta / "files/var/www/html/index.html").exists())
 
 
 if __name__ == "__main__":

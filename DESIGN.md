@@ -82,6 +82,14 @@ root = "/"
 # number of runs to retain per host after install (0 disables pruning)
 keep_runs = 10
 
+# optional gitignore-style patterns skipped when staging overlay/, toolbox/, depends/
+# (also supports [host.<name>].ignore)
+ignore = ["*.swp", "*~"]
+
+# follow .gitignore files from the repo root into each layer tree (default false;
+# also supports [host.<name>].gitignore)
+gitignore = true
+
 # per-host overrides live under [host.<name>]
 [host.router]
 layers = ["common", "groups/openwrt", "hosts/{host}"]
@@ -97,8 +105,11 @@ built under `$XDG_CACHE_HOME/cinch/<host>/stage`, top directory 0700 (R5),
 and removed immediately after sending to the host so secrets do not linger
 in the local cache.
 
-1. for each layer in order, copy `overlay/` into `stage/files/` and
-   `toolbox/` into `stage/toolbox/`, and read optional `diverted`. a later
+1. for each layer in order, copy `overlay/` into `stage/files/`, `toolbox/`
+   into `stage/toolbox/`, and `depends/` into `stage/depends/`, skipping paths
+   matched by `.gitignore` (when `gitignore = true`) or `ignore` rules (last
+   matching rule wins, with `!` negation and trailing `/` for directories).
+   read optional `diverted`. a later
    layer wins per path (R2, R21): a later `overlay/` entry replaces an earlier
    `overlay/` entry or un-diverts an earlier `diverted` entry, and a later
    `diverted` entry removes an earlier layer's `overlay/` entry. a path that is
@@ -199,14 +210,13 @@ cached stage, rolling back, listing runs, or running merged tools offline).
    `preview/` to `stage/`:
    - paths in `diverted` that exist on `$ROOT` are planned for diversion
      (directories are refused).
-   - paths previously tracked (union of previous `stage/manifest` or legacy
-     `stage/files/`, previous `stage/diverted`, `orig/files/`, and
-     `orig/created`) that are absent from both the new `manifest` and new
-     `diverted` are planned for restoration from `orig/files/` if a pre-cinch
-     original was saved, or removal if cinch created them (R20, R21).
+   - paths previously tracked (union of previous `stage/manifest`, previous
+     `stage/diverted`, `orig/files/`, and `orig/created`) that are absent from
+     both the new `manifest` and new `diverted` are planned for restoration
+     from `orig/files/` if a pre-cinch original was saved, or removal if cinch
+     created them (R20, R21).
 4. preview: print itemized lines, `would divert`/`would remove`/`would restore`
-   lines, `diff -u` for changed world-readable regular files (skipping diffs
-   for non-world-readable private files), and run matching hooks with
+   lines, `diff -u` for changed regular files, and run matching hooks with
    CINCH_DRYRUN=1 (R15, R16). stop.
 5. install: acquire an atomic lock directory `$ROOT/$STATE/lock`. unless `-y`
    or `CINCH_BATCH=1` is set, show the preview (diffs and dry-run hooks) and
@@ -331,7 +341,9 @@ cinch [-C repo] [-H hosts] [--root dir] runs
 invoking `cinch` without a subcommand executes the operations configured in
 `default` (or `[host.<name>].default`) per target host, supporting `push`,
 `run <tool> [args...]`, `rollback [run]`, and `runs` (each as a command string
-or argv array). `-H` / `--hosts` limits execution to a comma-separated (or
+or argv array). multiple operations for the same host stage and sync once (only
+when the list contains a `push` or `run`) and chain all host commands with `&&`
+in a single ssh/sudo session. `-H` / `--hosts` limits execution to a comma-separated (or
 repeated) subset of hosts; omitting it targets the `hosts = [...]` list in
 `cinch.toml` (error if neither is set). `-n` and `CINCH_DRYRUN=1` are the same
 thing. `-y` and `CINCH_BATCH=1` are the same thing. `--root` overrides
@@ -371,14 +383,6 @@ the operations bugs become the first red tests:
 - rollback restores the old content, owner and mode and removes created
   files
 - a host's stage holds nothing from other hosts' layers
-
-## migration (operations)
-
-1. add cinch.toml. move toolbox/private-paths into common/perms.
-2. turn the push-* scripts into hooks that act on the installed file instead
-   of copying from /srv/host/overlay, and honour DRYRUN.
-3. `cinch -n push <host>` until it is clean, then `cinch push`.
-4. scripts/sync, push-overlay and /srv/host stay until each host is moved.
 
 ## open questions
 

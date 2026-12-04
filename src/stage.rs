@@ -8,6 +8,7 @@ use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, Per
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
+use crate::ignore::{repo_relative_path, IgnoreMatcher, IgnoreRule};
 use crate::perms::{
     apply_exec_follows_read, parse_perms_file, resolve_perm, PermRule, DEFAULT_DIR_MODE,
     DEFAULT_FILE_MODE, DEFAULT_GROUP, DEFAULT_OWNER,
@@ -87,12 +88,22 @@ pub fn build_stage(
     let mut hooks = Vec::new();
     let mut seen_hooks = HashSet::new();
 
+    let ignore_rules = cfg.ignore_for(host);
+    let follow_gitignore = cfg.gitignore_for(host);
+
     for layer_rel in cfg.layers_for(host) {
         let layer = repo.join(&layer_rel);
         if !layer.is_dir() {
             continue;
         }
-        let added = merge_optional_tree(&layer.join(OVERLAY_DIR), &files_dir, &mut file_entries)?;
+        let added = merge_optional_tree(
+            repo,
+            &layer.join(OVERLAY_DIR),
+            &files_dir,
+            &mut file_entries,
+            ignore_rules,
+            follow_gitignore,
+        )?;
         let layer_overlay = reconcile_overlay_diverted(&added, &file_entries, &mut diverted)?;
         load_optional_diverted(
             &layer.join(DIVERTED_FILE),
@@ -101,8 +112,22 @@ pub fn build_stage(
             &layer_overlay,
             &mut diverted,
         )?;
-        merge_optional_tree(&layer.join(TOOLBOX_DIR), &toolbox_dir, &mut tool_entries)?;
-        merge_optional_tree(&layer.join(DEPENDS_DIR), &depends_dir, &mut depends_entries)?;
+        merge_optional_tree(
+            repo,
+            &layer.join(TOOLBOX_DIR),
+            &toolbox_dir,
+            &mut tool_entries,
+            ignore_rules,
+            follow_gitignore,
+        )?;
+        merge_optional_tree(
+            repo,
+            &layer.join(DEPENDS_DIR),
+            &depends_dir,
+            &mut depends_entries,
+            ignore_rules,
+            follow_gitignore,
+        )?;
         load_optional_perms(&layer.join(PERMS_FILE), &mut rules)?;
         load_optional_hooks(&layer.join(HOOKS_FILE), &mut hooks, &mut seen_hooks)?;
     }
@@ -202,24 +227,45 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
         .map_err(|e| format!("cannot chmod {}: {e}", path.display()))
 }
 
+struct TreeWalk<'a> {
+    entries: &'a mut BTreeMap<String, EntryKind>,
+    added: Vec<String>,
+    matcher: IgnoreMatcher,
+}
+
 fn merge_optional_tree(
+    repo: &Path,
     src: &Path,
     dst: &Path,
     entries: &mut BTreeMap<String, EntryKind>,
+    ignore_rules: &[IgnoreRule],
+    follow_gitignore: bool,
 ) -> Result<Vec<String>, String> {
-    let mut added = Vec::new();
-    if src.is_dir() {
-        merge_tree(src, dst, "", entries, &mut added)?;
+    if !src.is_dir() {
+        return Ok(Vec::new());
     }
-    Ok(added)
+    let repo_rel = repo_relative_path(repo, src);
+    let matcher = IgnoreMatcher::for_tree(
+        repo,
+        repo_rel.as_deref(),
+        follow_gitignore,
+        ignore_rules.to_vec(),
+    )?;
+    let mut walk = TreeWalk {
+        entries,
+        added: Vec::new(),
+        matcher,
+    };
+    merge_tree(src, dst, "", repo_rel.as_deref(), &mut walk)?;
+    Ok(walk.added)
 }
 
 fn merge_tree(
     src: &Path,
     dst: &Path,
     prefix: &str,
-    entries: &mut BTreeMap<String, EntryKind>,
-    added: &mut Vec<String>,
+    repo_prefix: Option<&str>,
+    walk: &mut TreeWalk,
 ) -> Result<(), String> {
     let mut children: Vec<_> = fs::read_dir(src)
         .map_err(|e| format!("cannot read {}: {e}", src.display()))?
@@ -232,47 +278,73 @@ fn merge_tree(
         let name_str = name
             .to_str()
             .ok_or_else(|| format!("non-utf8 path in {}", src.display()))?;
-        let rel = if prefix.is_empty() {
-            name_str.to_string()
-        } else {
-            format!("{prefix}/{name_str}")
-        };
-        copy_entry(&child.path(), &dst.join(&name), &rel, entries, added)?;
+        let rel = join_rel(prefix, name_str);
+        let repo_rel = repo_prefix.map(|rp| join_rel(rp, name_str));
+        let src_path = child.path();
+        let meta = fs::symlink_metadata(&src_path)
+            .map_err(|e| format!("cannot stat {}: {e}", src_path.display()))?;
+        if walk
+            .matcher
+            .is_ignored(repo_rel.as_deref(), &rel, meta.file_type().is_dir())
+        {
+            continue;
+        }
+        copy_entry(
+            &src_path,
+            &dst.join(&name),
+            &rel,
+            repo_rel.as_deref(),
+            &meta,
+            walk,
+        )?;
     }
     Ok(())
+}
+
+fn join_rel(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
 }
 
 fn copy_entry(
     src_path: &Path,
     dst_path: &Path,
     rel: &str,
-    entries: &mut BTreeMap<String, EntryKind>,
-    added: &mut Vec<String>,
+    repo_rel: Option<&str>,
+    meta: &fs::Metadata,
+    walk: &mut TreeWalk,
 ) -> Result<(), String> {
-    let meta = fs::symlink_metadata(src_path)
-        .map_err(|e| format!("cannot stat {}: {e}", src_path.display()))?;
     let ftype = meta.file_type();
-
     if ftype.is_dir() {
         ensure_dir_no_conflict(dst_path, rel)?;
-        entries.insert(rel.to_string(), EntryKind::Dir);
-        added.push(rel.to_string());
-        merge_tree(src_path, dst_path, rel, entries, added)
+        walk.entries.insert(rel.to_string(), EntryKind::Dir);
+        walk.added.push(rel.to_string());
+        let checkpoint = walk.matcher.checkpoint();
+        if let Some(dir_rel) = repo_rel {
+            walk.matcher.push_dir_gitignore(src_path, dir_rel)?;
+        }
+        let res = merge_tree(src_path, dst_path, rel, repo_rel, walk);
+        walk.matcher.rewind(checkpoint);
+        res
     } else if ftype.is_symlink() {
         remove_non_dir_or_conflict(dst_path, rel)?;
         let target = fs::read_link(src_path)
             .map_err(|e| format!("cannot readlink {}: {e}", src_path.display()))?;
         symlink(&target, dst_path)
             .map_err(|e| format!("cannot symlink {}: {e}", dst_path.display()))?;
-        entries.insert(rel.to_string(), EntryKind::Symlink);
-        added.push(rel.to_string());
+        walk.entries.insert(rel.to_string(), EntryKind::Symlink);
+        walk.added.push(rel.to_string());
         Ok(())
     } else if ftype.is_file() {
         remove_non_dir_or_conflict(dst_path, rel)?;
         copy_file_private(src_path, dst_path)?;
         let is_exec = (meta.mode() & 0o111) != 0;
-        entries.insert(rel.to_string(), EntryKind::File { is_exec });
-        added.push(rel.to_string());
+        walk.entries
+            .insert(rel.to_string(), EntryKind::File { is_exec });
+        walk.added.push(rel.to_string());
         Ok(())
     } else {
         Err(format!("unsupported file type at {}", src_path.display()))

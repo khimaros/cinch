@@ -102,45 +102,27 @@ pub fn send_stage(
     }
 }
 
-/// invoke the host stage's embedded cinch-host runner with the requested arguments.
-pub fn run_host(
-    host: &str,
-    root: &str,
-    state: &str,
-    subdir: &str,
-    args: &[&str],
-    interactive: bool,
-) -> Result<(), String> {
+/// build a POSIX sh command invoking the host stage's embedded cinch-host runner.
+pub fn host_shell_cmd(root: &str, state: &str, subdir: &str, args: &[&str]) -> String {
     let (_, stage_dir) = remote_state_paths(root, state, subdir);
     let script = format!("{stage_dir}/{HOST_SCRIPT_NAME}");
-
-    if is_local_host(host)? {
-        let mut argv = vec!["sh", &script, "--root", root];
-        argv.extend_from_slice(args);
-        run_local(&argv)
-    } else {
-        let mut parts = vec![
-            "sh".to_string(),
-            shell_quote(&script),
-            "--root".to_string(),
-            shell_quote(root),
-        ];
-        for arg in args {
-            parts.push(shell_quote(arg));
-        }
-        run_remote_shell(host, &parts.join(" "), interactive)
+    let mut parts = vec![
+        "sh".to_string(),
+        shell_quote(&script),
+        "--root".to_string(),
+        shell_quote(root),
+    ];
+    for arg in args {
+        parts.push(shell_quote(arg));
     }
+    parts.join(" ")
 }
 
-/// list recorded runs on the host, succeeding silently if never pushed.
-pub fn run_runs(host: &str, root: &str, state: &str, show_host: bool) -> Result<(), String> {
+/// build a POSIX sh command listing recorded runs on the host.
+pub fn runs_shell_cmd(host: &str, root: &str, state: &str, show_host: bool) -> String {
     let (_, stage_dir) = remote_state_paths(root, state, STAGE_SUBDIR);
     let script = format!("{stage_dir}/{HOST_SCRIPT_NAME}");
-    let run_cmd = format!(
-        "sh {} --root {} runs",
-        shell_quote(&script),
-        shell_quote(root)
-    );
+    let run_cmd = host_shell_cmd(root, state, STAGE_SUBDIR, &["runs"]);
     let body = if show_host {
         format!(
             "{run_cmd} | while IFS= read -r _l; do printf '%s: %s\\n' {} \"$_l\"; done",
@@ -149,11 +131,15 @@ pub fn run_runs(host: &str, root: &str, state: &str, show_host: bool) -> Result<
     } else {
         run_cmd
     };
-    let cmd = format!("if [ -f {} ]; then {body}; fi", shell_quote(&script));
+    format!("{{ if [ -f {} ]; then {body}; fi; }}", shell_quote(&script))
+}
+
+/// execute a POSIX sh command on the target host (locally via sudo or remotely via ssh).
+pub fn run_shell_on_host(host: &str, shell_cmd: &str, interactive: bool) -> Result<(), String> {
     if is_local_host(host)? {
-        run_local(&["sh", "-c", &cmd])
+        run_local(&["sh", "-c", shell_cmd])
     } else {
-        run_remote_shell(host, &cmd, false)
+        run_remote_shell(host, shell_cmd, interactive)
     }
 }
 

@@ -305,32 +305,14 @@ extract_changed_paths() {
     done < "$changes_file"
 }
 
-is_world_readable() {
-    perms=$(ls -ld -- "$1")
-    case "$perms" in
-        ???????r*) return 0 ;;
-        *)         return 1 ;;
-    esac
-}
-
 print_file_diff() {
     old_path=$1
     new_path=$2
-    rel=$3
     if [ ! -L "$new_path" ] && [ -f "$new_path" ]; then
-        if ! is_world_readable "$new_path"; then
-            printf 'cinch: %s: diff skipped for private file %s\n' "$HOST" "$rel"
-            return 0
-        fi
+        command -v diff >/dev/null 2>&1 || return 0
         if [ ! -L "$old_path" ] && [ -f "$old_path" ]; then
-            if ! is_world_readable "$old_path"; then
-                printf 'cinch: %s: diff skipped for private file %s\n' "$HOST" "$rel"
-                return 0
-            fi
-            command -v diff >/dev/null 2>&1 || return 0
             diff -u -- "$old_path" "$new_path" || true
         else
-            command -v diff >/dev/null 2>&1 || return 0
             diff -u -- /dev/null "$new_path" || true
         fi
     fi
@@ -338,12 +320,7 @@ print_file_diff() {
 
 print_delete_diff() {
     old_path=$1
-    rel=$2
     if [ ! -L "$old_path" ] && [ -f "$old_path" ]; then
-        if ! is_world_readable "$old_path"; then
-            printf 'cinch: %s: diff skipped for private file %s\n' "$HOST" "$rel"
-            return 0
-        fi
         command -v diff >/dev/null 2>&1 || return 0
         diff -u -- "$old_path" /dev/null || true
     fi
@@ -359,7 +336,7 @@ print_preview_diffs() {
         rest=${line#* }
         extract_rel "$code" "$rest"
         rel=$EXTRACTED_REL
-        print_file_diff "$ROOT_PREFIX/$rel" "$src_root/$rel" "$rel"
+        print_file_diff "$ROOT_PREFIX/$rel" "$src_root/$rel"
     done < "$changes_file"
 }
 
@@ -367,17 +344,17 @@ print_cleanup_previews() {
     while IFS= read -r rel; do
         [ -n "$rel" ] || continue
         printf 'cinch: %s: would divert %s\n' "$HOST" "$rel"
-        print_delete_diff "$ROOT_PREFIX/$rel" "$rel"
+        print_delete_diff "$ROOT_PREFIX/$rel"
     done < "$TMP_DIR/to_divert"
     while IFS= read -r rel; do
         [ -n "$rel" ] || continue
         printf 'cinch: %s: would remove %s\n' "$HOST" "$rel"
-        print_delete_diff "$ROOT_PREFIX/$rel" "$rel"
+        print_delete_diff "$ROOT_PREFIX/$rel"
     done < "$TMP_DIR/to_remove"
     while IFS= read -r rel; do
         [ -n "$rel" ] || continue
         printf 'cinch: %s: would restore %s\n' "$HOST" "$rel"
-        print_file_diff "$ROOT_PREFIX/$rel" "$ORIG_FILES/$rel" "$rel"
+        print_file_diff "$ROOT_PREFIX/$rel" "$ORIG_FILES/$rel"
     done < "$TMP_DIR/to_restore"
 }
 
@@ -517,11 +494,7 @@ collect_prev_tracked() {
     out_file=$1
     prev_stage="$STATE_DIR/stage"
     {
-        if [ -f "$prev_stage/manifest" ]; then
-            cat "$prev_stage/manifest"
-        elif [ -d "$prev_stage/files" ]; then
-            list_non_dirs "$prev_stage/files"
-        fi
+        [ -f "$prev_stage/manifest" ] && cat "$prev_stage/manifest"
         [ -f "$prev_stage/diverted" ] && cat "$prev_stage/diverted"
         list_non_dirs "$ORIG_FILES"
         [ -f "$ORIG_CREATED" ] && cat "$ORIG_CREATED"

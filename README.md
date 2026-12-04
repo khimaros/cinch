@@ -34,11 +34,13 @@ cinch [-C repo] [-H hosts] [--root dir] runs
 ```
 
 when invoked without a subcommand, `cinch` runs the operations configured by
-`default` (or `[host.<name>].default`) in `cinch.toml`, per target host.
+`default` (or `[host.<name>].default`) in `cinch.toml`, per target host
+(staging and syncing at most once per host and chaining all host commands in a
+single ssh/sudo session).
 
 - `-C repo`: config repository containing `cinch.toml` (default `.`)
 - `-H`, `--hosts host1,host2`: target a subset of hosts (comma-separated or repeatable; defaults to `hosts = [...]` in `cinch.toml`)
-- `-n` or `CINCH_DRYRUN=1`: preview itemized changes, unified diffs (skipping diffs for non-world-readable files), and hook dry runs
+- `-n` or `CINCH_DRYRUN=1`: preview itemized changes, unified diffs, and hook dry runs
 - `-y` or `CINCH_BATCH=1`: assume yes for prompts and run in non-interactive batch mode (default prompts before mutating)
 - `--root dir`: override target root and state prefix (default from `cinch.toml` or `/`)
 - `CINCH_SSH`: ssh command override for remote hosts (default `ssh`)
@@ -67,6 +69,8 @@ env = ["LANG"]
 root = "/"
 state = "var/lib/cinch"
 keep_runs = 10
+gitignore = true
+ignore = ["*.swp", "*~"]
 
 [host.router]
 layers = ["common", "groups/openwrt", "hosts/{host}"]
@@ -79,7 +83,12 @@ root = "/data/data/com.termux/files/usr"
 `default` (and `[host.<name>].default`) accepts operations (`push`,
 `run <tool> [args...]`, `rollback [run]`, `runs`) as command strings or argv
 arrays (for example `["run", "update", "--msg", "two words"]`), executed in
-order for each target host. `[host.<name>].state` is also supported per host.
+order for each target host. `[host.<name>].state`, `[host.<name>].ignore`, and
+`[host.<name>].gitignore` are also supported per host. `ignore` accepts
+gitignore-style glob patterns (`*`, `?`, `[...]`, `**`, trailing `/` for
+directories, leading `!` for negation) anchored to each layer's `overlay/`,
+`toolbox/`, and `depends/` roots; `gitignore = true` also follows `.gitignore`
+files from the repo root down into each layer tree.
 set `keep_runs = 0` to disable run pruning.
 
 ## repo layout
