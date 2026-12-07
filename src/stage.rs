@@ -25,6 +25,9 @@ const DEPENDS_DIR: &str = "depends";
 const PERMS_FILE: &str = "perms";
 const HOOKS_FILE: &str = "hooks";
 const DIVERTED_FILE: &str = "diverted";
+const BLOBS_FILE: &str = "blobs";
+const BLOBS_DIR: &str = "blobs";
+const BLOB_OWNERS_FILE: &str = "blob_owners";
 const MANIFEST_FILE: &str = "manifest";
 const HOST_SCRIPT_NAME: &str = "cinch-host";
 const HOST_SCRIPT: &str = include_str!("cinch-host");
@@ -71,6 +74,7 @@ pub fn build_stage(
     host: &str,
     root: &str,
     stage_dir: &Path,
+    include_blobs: bool,
 ) -> Result<(), String> {
     prepare_private_dir(stage_dir)?;
     let files_dir = stage_dir.join("files");
@@ -84,6 +88,7 @@ pub fn build_stage(
     let mut tool_entries = BTreeMap::new();
     let mut depends_entries = BTreeMap::new();
     let mut diverted = BTreeSet::new();
+    let mut blobs = BTreeMap::new();
     let mut rules = Vec::new();
     let mut hooks = Vec::new();
     let mut seen_hooks = HashSet::new();
@@ -128,6 +133,9 @@ pub fn build_stage(
             ignore_rules,
             follow_gitignore,
         )?;
+        if include_blobs {
+            load_optional_blobs(repo, &layer.join(BLOBS_FILE), &mut blobs)?;
+        }
         load_optional_perms(&layer.join(PERMS_FILE), &mut rules)?;
         load_optional_hooks(&layer.join(HOOKS_FILE), &mut hooks, &mut seen_hooks)?;
     }
@@ -135,6 +143,7 @@ pub fn build_stage(
     normalize_tree(&toolbox_dir, &tool_entries)?;
     normalize_tree(&depends_dir, &depends_entries)?;
     let (owners, dirs) = apply_perms(&files_dir, &file_entries, &rules)?;
+    let blob_owners = stage_blobs(host, stage_dir, &blobs, &file_entries, &diverted, &rules)?;
     let manifest: Vec<String> = file_entries
         .iter()
         .filter(|(_, kind)| !matches!(kind, EntryKind::Dir))
@@ -150,6 +159,11 @@ pub fn build_stage(
     )?;
     write_lines(&stage_dir.join("hooks"), &hooks, PRIVATE_FILE_MODE)?;
     write_lines(&stage_dir.join("owners"), &owners, PRIVATE_FILE_MODE)?;
+    write_lines(
+        &stage_dir.join(BLOB_OWNERS_FILE),
+        &blob_owners,
+        PRIVATE_FILE_MODE,
+    )?;
     write_lines(&stage_dir.join("dirs"), &dirs, PRIVATE_FILE_MODE)?;
     write_env_file(&stage_dir.join("env"), &cfg.env)?;
     write_meta_file(&stage_dir.join("meta"), host, root, cfg.keep_runs)?;
@@ -509,6 +523,142 @@ fn load_optional_perms(path: &Path, rules: &mut Vec<PermRule>) -> Result<(), Str
         rules.extend(parse_perms_file(path)?);
     }
     Ok(())
+}
+
+fn load_optional_blobs(
+    repo: &Path,
+    path: &Path,
+    blobs: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() != 2 {
+            return Err(format!(
+                "{}:{}: expected '<source> <dest>'",
+                path.display(),
+                idx + 1
+            ));
+        }
+        let src = resolve_blob_source(repo, parts[0], path, idx + 1)?;
+        let dest = resolve_blob_dest(parts[1], &src, path, idx + 1)?;
+        blobs.insert(dest, src);
+    }
+    Ok(())
+}
+
+fn resolve_blob_source(
+    repo: &Path,
+    raw: &str,
+    file: &Path,
+    line_no: usize,
+) -> Result<PathBuf, String> {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        let home = env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
+        PathBuf::from(home).join(rest)
+    } else {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            repo.join(p)
+        }
+    };
+    let canonical = fs::canonicalize(&expanded).map_err(|e| {
+        format!(
+            "{}:{}: blob source '{}' not found: {e}",
+            file.display(),
+            line_no,
+            expanded.display()
+        )
+    })?;
+    let meta = fs::metadata(&canonical)
+        .map_err(|e| format!("cannot stat {}: {e}", canonical.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{}:{}: blob source '{}' is not a regular file",
+            file.display(),
+            line_no,
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+fn resolve_blob_dest(raw: &str, src: &Path, file: &Path, line_no: usize) -> Result<String, String> {
+    let dest = if let Some(dir) = raw.strip_suffix('/') {
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("non-utf8 blob filename: {}", src.display()))?;
+        if dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir}/{name}")
+        }
+    } else {
+        raw.to_string()
+    };
+    if dest.starts_with('/')
+        || dest.ends_with('/')
+        || dest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "{}:{}: invalid blob dest '{}'",
+            file.display(),
+            line_no,
+            raw
+        ));
+    }
+    Ok(dest)
+}
+
+fn stage_blobs(
+    host: &str,
+    stage_dir: &Path,
+    blobs: &BTreeMap<String, PathBuf>,
+    file_entries: &BTreeMap<String, EntryKind>,
+    diverted: &BTreeSet<String>,
+    rules: &[PermRule],
+) -> Result<Vec<String>, String> {
+    if blobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    eprintln!("cinch: {host}: staging blobs");
+    let blobs_dir = stage_dir.join(BLOBS_DIR);
+    create_dir_mode(&blobs_dir, DEFAULT_DIR_MODE)?;
+    let mut blob_owners = Vec::new();
+    for (rel, src) in blobs {
+        if file_entries.contains_key(rel) || diverted.contains(rel) {
+            return Err(format!(
+                "layer conflict on '{rel}': blob conflicts with overlay or diverted path"
+            ));
+        }
+        let dst = blobs_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        copy_file_private(src, &dst)?;
+        let meta = fs::metadata(src).map_err(|e| format!("cannot stat {}: {e}", src.display()))?;
+        let is_exec = (meta.mode() & 0o111) != 0;
+        let resolved = resolve_perm(rel, is_exec, rules);
+        if resolved.owner != DEFAULT_OWNER || resolved.group != DEFAULT_GROUP {
+            blob_owners.push(format!("{} {} {}", resolved.owner, resolved.group, rel));
+        }
+        set_mode(&dst, resolved.mode)?;
+    }
+    Ok(blob_owners)
 }
 
 fn load_optional_hooks(

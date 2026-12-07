@@ -40,6 +40,12 @@ letters in brackets refer to the operations requirement codes.
   cinch never managed them; originals are preserved in `$STATE/orig/` so
   removing a path from `diverted` restores it. later layers override earlier
   layers between `overlay/` and `diverted`.
+- R22. a per-layer `blobs` file maps out-of-repo local files or symlinks to
+  host destinations (`<source> <dest>`), synced in the same rsync pass via
+  `--compare-dest` (zero bytes transferred when unchanged), moved atomically
+  into `$ROOT` without lingering in `$STATE` or rollback backups, governed by
+  `perms`, and firing matching `hooks`. `--no-blobs` / `CINCH_NO_BLOBS=1` and
+  `cinch run` skip blobs so config pushes stay portable.
 
 ## hooks
 

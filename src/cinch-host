@@ -145,15 +145,18 @@ init_tmp() {
     mkdir -p "$TMP_DIR"
 }
 
-apply_owners() {
-    if [ "$IS_ROOT" -ne 1 ]; then
+apply_owners_to_tree() {
+    tree_dir=$1
+    owners_file=$2
+    if [ "$IS_ROOT" -ne 1 ] || [ ! -d "$tree_dir" ]; then
         return 0
     fi
-    chown -hR 0:0 "$STAGE/files"
-    [ -s "$STAGE/owners" ] || return 0
+    chown -hR 0:0 "$tree_dir"
+    [ -s "$owners_file" ] || return 0
 
     while IFS=' ' read -r owner group rel <&3; do
         [ -n "$owner" ] || continue
+        path_exists "$tree_dir/$rel" || continue
         if ! id -u "$owner" >/dev/null 2>&1; then
             printf 'cinch: %s: warning: unknown user %s for %s, leaving root\n' \
                 "$HOST" "$owner" "$rel" >&2
@@ -166,11 +169,16 @@ apply_owners() {
                 continue
             fi
         fi
-        if ! chown -h "$owner:$group" "$STAGE/files/$rel" 2>/dev/null; then
+        if ! chown -h "$owner:$group" "$tree_dir/$rel" 2>/dev/null; then
             printf 'cinch: %s: warning: chown %s:%s failed for %s, leaving root\n' \
                 "$HOST" "$owner" "$group" "$rel" >&2
         fi
-    done 3< "$STAGE/owners"
+    done 3< "$owners_file"
+}
+
+apply_owners() {
+    apply_owners_to_tree "$STAGE/files" "$STAGE/owners"
+    apply_owners_to_tree "$STAGE/blobs" "$STAGE/blob_owners"
 }
 
 build_list() {
@@ -192,6 +200,7 @@ build_list() {
 run_rsync_sync() {
     dry_flag=$1
     list_file=$2
+    src_dir=${3:-$STAGE/files}
     set -- -i --relative --no-implied-dirs --checksum --perms --links --devices
     if [ -n "$dry_flag" ]; then
         set -- -n "$@"
@@ -199,7 +208,7 @@ run_rsync_sync() {
     if [ "$IS_ROOT" -eq 1 ]; then
         set -- "$@" --owner --group
     fi
-    rsync "$@" --files-from="$list_file" "$STAGE/files/" "$ROOT_SLASH"
+    rsync "$@" --files-from="$list_file" "$src_dir/" "$ROOT_SLASH"
 }
 
 run_rsync_backup() {
@@ -356,6 +365,10 @@ print_cleanup_previews() {
         printf 'cinch: %s: would restore %s\n' "$HOST" "$rel"
         print_file_diff "$ROOT_PREFIX/$rel" "$ORIG_FILES/$rel"
     done < "$TMP_DIR/to_restore"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf 'cinch: %s: blob %s\n' "$HOST" "$rel"
+    done < "$TMP_DIR/blob_changes"
 }
 
 confirm_action() {
@@ -383,9 +396,9 @@ promote_stage() {
     mkdir -p "$target"
     chmod 0700 "$target"
     if [ "$IS_ROOT" -eq 1 ]; then
-        rsync -a --checksum --delete "$STAGE/" "$target/"
+        rsync -a --checksum --delete --exclude=/blobs "$STAGE/" "$target/"
     else
-        rsync -rlpt --checksum --delete "$STAGE/" "$target/"
+        rsync -rlpt --checksum --delete --exclude=/blobs "$STAGE/" "$target/"
     fi
     STAGE=$target
 }
@@ -572,6 +585,47 @@ build_all_changes() {
         [ -n "$rel" ] || continue
         printf 'restored %s\n' "$rel" >> "$out_file"
     done < "$TMP_DIR/to_restore"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf 'blob %s\n' "$rel" >> "$out_file"
+    done < "$TMP_DIR/blob_changes"
+}
+
+plan_blobs() {
+    : > "$TMP_DIR/blob_list"
+    : > "$TMP_DIR/blob_changes"
+    [ -d "$STAGE/blobs" ] || return 0
+    list_non_dirs "$STAGE/blobs" | LC_ALL=C sort > "$TMP_DIR/blob_list"
+    [ -s "$TMP_DIR/blob_list" ] || return 0
+    run_rsync_sync -n "$TMP_DIR/blob_list" "$STAGE/blobs" > "$TMP_DIR/blob_rsync"
+    extract_changed_paths "$TMP_DIR/blob_rsync" "$TMP_DIR/blob_changes"
+}
+
+apply_blobs() {
+    blob_stage=$1
+    [ -d "$blob_stage" ] || return 0
+    if [ -s "$TMP_DIR/blob_changes" ]; then
+        printf 'cinch: %s: installing blobs\n' "$HOST" >&2
+    fi
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        src="$blob_stage/$rel"
+        dst="$ROOT_PREFIX/$rel"
+        parent=$(dirname -- "$dst")
+        if [ ! -d "$parent" ]; then
+            (umask 022 && mkdir -p -- "$parent")
+        fi
+        tmp_dst="${dst}.cinch-tmp.$$"
+        if ln -- "$src" "$tmp_dst" 2>/dev/null; then
+            mv -f -- "$tmp_dst" "$dst"
+            rm -f -- "$src"
+        elif [ "$IS_ROOT" -eq 1 ]; then
+            rsync -lpgo --remove-source-files -- "$src" "$dst"
+        else
+            rsync -lp --remove-source-files -- "$src" "$dst"
+        fi
+    done < "$TMP_DIR/blob_changes"
+    rm -rf -- "$blob_stage"
 }
 
 plan_push() {
@@ -581,6 +635,7 @@ plan_push() {
     if [ -s "$TMP_DIR/list" ]; then
         run_rsync_sync -n "$TMP_DIR/list" > "$TMP_DIR/rsync_changes"
     fi
+    plan_blobs
     plan_cleanup
     build_all_changes "$TMP_DIR/changes"
 }
@@ -760,7 +815,9 @@ do_install() {
     acquire_lock
     init_tmp
     plan_push
+    blob_stage="$STAGE/blobs"
     if [ ! -s "$TMP_DIR/changes" ]; then
+        rm -rf -- "$blob_stage"
         cleanup_stale_orig
         promote_stage
         return 0
@@ -793,6 +850,7 @@ do_install() {
     if [ -s "$TMP_DIR/list" ]; then
         run_rsync_sync "" "$TMP_DIR/list" >/dev/null
     fi
+    apply_blobs "$blob_stage"
     apply_cleanup_and_orig
     prune_runs "$KEEP_RUNS"
     run_hooks "$RUN_DIR/changes" 0 "$RUN_DIR" 1

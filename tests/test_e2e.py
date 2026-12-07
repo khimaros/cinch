@@ -2053,6 +2053,175 @@ class CinchE2ETest(unittest.TestCase):
         self.assertTrue((stage_beta / "files/etc/.good.conf.swp").exists())
         self.assertTrue((stage_beta / "files/var/www/html/index.html").exists())
 
+    def test_blobs_sync_atomic_move_hooks_and_portability(self):
+        """blobs sync via --compare-dest, move atomically without stage bloat, fire hooks, and honor --no-blobs."""
+        blobs_src = self.tmp / "ext-blobs"
+        blobs_src.mkdir()
+
+        # executable binary (fixed file dest) and symlinked release tarball (dir dest)
+        bin_v1 = blobs_src / "aimbot"
+        bin_v1.write_bytes(b"\x7fELF\x00aimbot-v1\n")
+        bin_v1.chmod(0o775)
+
+        tb_v1 = blobs_src / "hmux-v1.tar.gz"
+        tb_v1.write_bytes(b"\x1f\x8b\x08\x00tarball-v1\n")
+        tb_v1.chmod(0o664)
+        tb_v2 = blobs_src / "hmux-v2.tar.gz"
+        tb_v2.write_bytes(b"\x1f\x8b\x08\x00tarball-v2\n")
+        tb_v2.chmod(0o664)
+        prod_link = blobs_src / "prod.tar.gz"
+        prod_link.symlink_to(tb_v1.name)
+
+        # earlier layer blob overridden by host layer
+        override_v0 = blobs_src / "override-v0"
+        override_v0.write_bytes(b"v0")
+        override_v1 = blobs_src / "override-v1"
+        override_v1.write_bytes(b"v1")
+
+        # secret blob governed by perms rule
+        priv_blob = blobs_src / "priv.bin"
+        priv_blob.write_bytes(b"secret-blob-bytes")
+        priv_blob.chmod(0o644)
+
+        hook_log = self.tmp / "blob-hooks.log"
+        write_text(
+            self.repo / "common/blobs",
+            f"{override_v0} usr/local/share/over.bin\n",
+        )
+        write_text(
+            self.repo / "hosts/alpha/blobs",
+            (
+                "# local build artifacts\n"
+                f"{bin_v1} usr/local/bin/aimbot\n"
+                f"{prod_link} srv/hmux/images/\n"
+                f"{override_v1} usr/local/share/over.bin\n"
+                f"{priv_blob} etc/secret/priv.bin\n"
+            ),
+        )
+        write_text(self.repo / "hosts/alpha/perms", "etc/secret root root 0600\n")
+        write_text(
+            self.repo / "hosts/alpha/hooks",
+            (
+                "srv/hmux/images/* on-hmux\n"
+                "usr/local/bin/aimbot on-aimbot\n"
+            ),
+        )
+        for tool in ("on-hmux", "on-aimbot"):
+            write_text(
+                self.repo / f"hosts/alpha/toolbox/{tool}",
+                (
+                    "#!/bin/sh\n"
+                    f"printf '{tool} dry=%s changed=%s\\n' \"$CINCH_DRYRUN\" \"$CHANGED\" >> '{hook_log}'\n"
+                ),
+                mode=0o755,
+            )
+        write_text(
+            self.repo / "hosts/alpha/toolbox/noop",
+            "#!/bin/sh\nprintf 'noop ok\\n'\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "hosts/alpha/overlay/etc/app.conf", "v1\n")
+
+        # dry run previews blobs without binary diff spam, runs hooks with DRYRUN=1, leaves root untouched
+        dry = self.run_cinch(["-n", "push"])
+        self.assertIn("cinch: alpha: staging blobs", dry.stderr)
+        self.assertIn("cinch: alpha: syncing blobs", dry.stderr)
+        self.assertNotIn("cinch: alpha: installing blobs", dry.stderr)
+        self.assertIn("blob usr/local/bin/aimbot", dry.stdout)
+        self.assertIn("blob srv/hmux/images/hmux-v1.tar.gz", dry.stdout)
+        self.assertNotIn("\x7fELF", dry.stdout)
+        self.assertFalse((self.root / "usr/local/bin/aimbot").exists())
+        self.assertFalse((self.root / "srv/hmux/images/hmux-v1.tar.gz").exists())
+        dry_hooks = hook_log.read_text().splitlines()
+        self.assertIn("on-hmux dry=1 changed=srv/hmux/images/hmux-v1.tar.gz", dry_hooks)
+        self.assertIn("on-aimbot dry=1 changed=usr/local/bin/aimbot", dry_hooks)
+
+        # live push installs normalized modes, perms, layer override, fires hooks, leaves 0 bytes in stage/preview/orig/backup
+        hook_log.unlink()
+        live = self.run_cinch(["-y", "push"])
+        self.assertIn("cinch: alpha: staging blobs", live.stderr)
+        self.assertIn("cinch: alpha: syncing blobs", live.stderr)
+        self.assertIn("cinch: alpha: installing blobs", live.stderr)
+        aimbot_dst = self.root / "usr/local/bin/aimbot"
+        hmux_dst = self.root / "srv/hmux/images/hmux-v1.tar.gz"
+        over_dst = self.root / "usr/local/share/over.bin"
+        priv_dst = self.root / "etc/secret/priv.bin"
+        self.assertEqual(aimbot_dst.read_bytes(), b"\x7fELF\x00aimbot-v1\n")
+        self.assertEqual(stat.S_IMODE(aimbot_dst.stat().st_mode), 0o755)
+        self.assertEqual(hmux_dst.read_bytes(), b"\x1f\x8b\x08\x00tarball-v1\n")
+        self.assertEqual(stat.S_IMODE(hmux_dst.stat().st_mode), 0o644)
+        self.assertEqual(over_dst.read_bytes(), b"v1")
+        self.assertEqual(stat.S_IMODE(priv_dst.stat().st_mode), 0o600)
+        self.assertEqual(
+            hook_log.read_text().splitlines(),
+            [
+                "on-hmux dry=0 changed=srv/hmux/images/hmux-v1.tar.gz",
+                "on-aimbot dry=0 changed=usr/local/bin/aimbot",
+            ],
+        )
+        # no lingering blobs in state/preview, state/stage, orig, or run backups
+        state_dir = self.root / "var/lib/cinch"
+        self.assertFalse((state_dir / "stage/blobs").exists())
+        self.assertFalse((state_dir / "preview/blobs/usr/local/bin/aimbot").exists())
+        self.assertFalse((state_dir / "orig/files/usr/local/bin/aimbot").exists())
+        runs = sorted((state_dir / "runs").iterdir())
+        self.assertEqual(len(runs), 1)
+        self.assertFalse((runs[0] / "backup/usr/local/bin/aimbot").exists())
+
+        # second push is idempotent: 0 bytes transferred into preview/blobs and no hooks run
+        hook_log.unlink()
+        again = self.run_cinch(["-y", "push"])
+        self.assertEqual(again.stdout.strip(), "")
+        self.assertNotIn("cinch: alpha: installing blobs", again.stderr)
+        self.assertFalse(hook_log.exists())
+        self.assertFalse((state_dir / "preview/blobs/usr/local/bin/aimbot").exists())
+
+        # repoint prod.tar.gz symlink to v2 and update aimbot binary: only those transfer and fire hooks
+        prod_link.unlink()
+        prod_link.symlink_to(tb_v2.name)
+        bin_v1.write_bytes(b"\x7fELF\x00aimbot-v2-updated\n")
+        self.run_cinch(["-y", "push"])
+        self.assertEqual(aimbot_dst.read_bytes(), b"\x7fELF\x00aimbot-v2-updated\n")
+        self.assertTrue((self.root / "srv/hmux/images/hmux-v2.tar.gz").exists())
+        # previous tarball stays on host (blobs are not manifest-pruned)
+        self.assertTrue(hmux_dst.exists())
+        self.assertEqual(
+            hook_log.read_text().splitlines(),
+            [
+                "on-hmux dry=0 changed=srv/hmux/images/hmux-v2.tar.gz",
+                "on-aimbot dry=0 changed=usr/local/bin/aimbot",
+            ],
+        )
+
+        # rollback of a run that also changed an overlay file restores overlay but leaves blobs untouched
+        write_text(self.repo / "hosts/alpha/overlay/etc/app.conf", "v2\n")
+        bin_v1.write_bytes(b"\x7fELF\x00aimbot-v3\n")
+        self.run_cinch(["-y", "push"])
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v2\n")
+        self.assertEqual(aimbot_dst.read_bytes(), b"\x7fELF\x00aimbot-v3\n")
+        self.run_cinch(["-y", "rollback"])
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v1\n")
+        self.assertEqual(aimbot_dst.read_bytes(), b"\x7fELF\x00aimbot-v3\n")
+
+        # missing blob source fails push by default, but succeeds with --no-blobs and with cinch run
+        bin_v1.unlink()
+        missing = self.run_cinch(["-n", "push"], check=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("aimbot", missing.stderr)
+
+        write_text(self.repo / "hosts/alpha/overlay/etc/app.conf", "v3\n")
+        self.run_cinch(["-y", "--no-blobs", "push"])
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v3\n")
+
+        run_out = self.run_cinch(["run", "noop"])
+        self.assertIn("noop ok", run_out.stdout)
+
+        # blob path conflicting with overlay fails staging
+        write_text(self.repo / "hosts/alpha/blobs", f"{override_v1} etc/app.conf\n")
+        conflict = self.run_cinch(["-n", "push"], check=False)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("conflict", conflict.stderr.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

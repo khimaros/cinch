@@ -42,6 +42,7 @@ single ssh/sudo session).
 - `-H`, `--hosts host1,host2`: target a subset of hosts (comma-separated or repeatable; defaults to `hosts = [...]` in `cinch.toml`)
 - `-n` or `CINCH_DRYRUN=1`: preview itemized changes, unified diffs, and hook dry runs
 - `-y` or `CINCH_BATCH=1`: assume yes for prompts and run in non-interactive batch mode (default prompts before mutating)
+- `--no-blobs` or `CINCH_NO_BLOBS=1`: skip per-layer `blobs` manifests (also skipped automatically by `cinch run`)
 - `--root dir`: override target root and state prefix (default from `cinch.toml` or `/`)
 - `CINCH_SSH`: ssh command override for remote hosts (default `ssh`)
 
@@ -102,8 +103,9 @@ common/
   perms       optional, `path owner group mode` rules (`-` keeps default)
   hooks       optional, `pattern command...` lines (sh `case` patterns)
   diverted    optional, relative host paths to remove (restored if later un-diverted)
+  blobs       optional, `<source> <dest>` local binaries/tarballs synced outside git
 hosts/<host>/
-  overlay/ toolbox/ depends/ perms hooks diverted
+  overlay/ toolbox/ depends/ perms hooks diverted blobs
 ```
 
 ### managed file cleanup and `diverted`

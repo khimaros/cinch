@@ -48,8 +48,9 @@ common/
   perms           optional
   hooks           optional
   diverted        optional, newline-separated relative paths to remove on host
+  blobs           optional, `<source> <dest>` mappings for out-of-repo binaries/tarballs
 hosts/<host>/
-  overlay/ toolbox/ depends/ perms hooks diverted
+  overlay/ toolbox/ depends/ perms hooks diverted blobs
 ```
 
 other files in a layer (Makefile, README.md) are ignored by cinch.
@@ -119,8 +120,37 @@ in the local cache.
    symlinks are kept as symlinks.
 3. apply `perms` rules (below), which can change modes and record owners.
 4. concatenate every layer's `hooks` in layer order into `stage/hooks`.
-5. write `manifest`, `diverted`, `owners`, `dirs`, `env`, `meta` (`HOST`,
-   `ROOT`, `KEEP_RUNS`) and the embedded `cinch-host`.
+5. write `manifest`, `diverted`, `hooks`, `owners`, `blob_owners`, `dirs`,
+   `env`, `meta` (`HOST`, `ROOT`, `KEEP_RUNS`) and the embedded `cinch-host`.
+
+### blobs
+
+a per-layer `blobs` file lists `<source> <dest>` mappings (one per line, `#`
+comments ignored) for large or locally built artifacts kept outside git (R22):
+
+```
+~/src/project/target/release/tool   usr/local/bin/tool
+../app/dist/prod.tar.gz             srv/app/images/
+```
+
+- `<source>` expands `~/` via `$HOME`, resolves relative paths against the repo
+  root, and follows symlinks to the real target file.
+- `<dest>` is a relative host path. a trailing `/` appends the resolved source
+  filename (so a `prod.tar.gz` symlink installs under its versioned target
+  name). later layers win per resolved `<dest>`; conflicts with `overlay/` or
+  `diverted` fail staging.
+- modes and owners follow `R3`/`R4`/`perms` (stored in `stage/blob_owners`).
+- `send_stage` creates `$STATE/blob-ref/blobs -> $ROOT` in the existing
+  `--rsync-path` prep step and passes `--compare-dest=$STATE/blob-ref` to the
+  single stage `rsync` call, so unchanged blobs transfer zero bytes and never
+  land in `preview/blobs/`.
+- `cinch-host` moves staged blobs atomically into `$ROOT` (hardlink + `rename`
+  on the same filesystem, `rsync --remove-source-files` across filesystems),
+  removes `$STAGE/blobs`, excludes `/blobs` from `promote_stage`, skips `orig/`
+  and `runs/<id>/backup/` snapshots for blobs, and feeds `blob <dest>` entries
+  into `hooks` (`CHANGED`).
+- `cinch run` (without `push`) and `--no-blobs` / `CINCH_NO_BLOBS=1` skip
+  `blobs` so machines without local build outputs can still push configs.
 
 `cinch stage <host> <dir>` writes the stage to a directory for inspection.
 it refuses to overwrite an existing non-empty directory unless it carries a

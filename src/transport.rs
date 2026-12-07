@@ -65,21 +65,36 @@ pub fn send_stage(
     let (state_dir, stage_dir) = remote_state_paths(root, state, subdir);
     let src = format!("{}/", local_stage.display());
     let lock_dir = format!("{state_dir}/lock");
+    let blob_ref = format!("{state_dir}/blob-ref");
+    let blob_link = format!("{blob_ref}/blobs");
+    let compare_dest = format!("--compare-dest={blob_ref}");
     let prep = format!(
         "if [ -e {} ]; then printf 'cinch: %s: host is locked (%s)\\n' {} {} >&2; exit 1; fi; \
-         mkdir -p -m 0700 {} && chmod 0700 {} && mkdir -p -m 0700 {}",
+         mkdir -p -m 0700 {} && chmod 0700 {} && mkdir -p -m 0700 {} && \
+         mkdir -p -m 0700 {} && ln -sfn {} {}",
         shell_quote(&lock_dir),
         shell_quote(host),
         shell_quote(&lock_dir),
         shell_quote(&state_dir),
         shell_quote(&state_dir),
-        shell_quote(&stage_dir)
+        shell_quote(&stage_dir),
+        shell_quote(&blob_ref),
+        shell_quote(root),
+        shell_quote(&blob_link)
     );
 
     if is_local_host(host)? {
         run_local(&["sh", "-c", &prep])?;
         let dst = format!("{stage_dir}/");
-        run_local(&["rsync", "-rlp", "--checksum", "--delete", &src, &dst])
+        run_local(&[
+            "rsync",
+            "-rlp",
+            "--checksum",
+            "--delete",
+            &compare_dest,
+            &src,
+            &dst,
+        ])
     } else {
         let ssh_cmd = ssh_command_string();
         let rsync_path = format!("{prep} && rsync");
@@ -89,6 +104,7 @@ pub fn send_stage(
                 "-rlp",
                 "--checksum",
                 "--delete",
+                &compare_dest,
                 "-e",
                 &ssh_cmd,
                 "--rsync-path",
