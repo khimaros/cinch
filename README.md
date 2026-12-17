@@ -36,7 +36,7 @@ cinch [-C repo] [-n] [-H host] shell [host] [-- cmd...]
 ```
 
 when invoked without a subcommand, `cinch` runs the operations configured by
-`default` (or `[host.<name>].default`) in `cinch.toml`, per target host
+`tasks` (or `[host.<name>].tasks`) in `cinch.toml`, per target host
 (staging and syncing at most once per host and chaining all host commands in a
 single ssh/sudo session).
 
@@ -69,7 +69,7 @@ stage). directly on the host, with no network or control machine:
 
 ```toml
 hosts = ["web", "db"]
-default = ["push", "run update"]
+tasks = ["push", "run update"]
 layers = ["common", "hosts/{host}"]
 env = ["LANG"]
 root = "/"
@@ -81,14 +81,14 @@ shell = ["screen", "-x", "-R", "-S", "control"]
 
 [host.router]
 layers = ["common", "groups/openwrt", "hosts/{host}"]
-default = ["push"]
+tasks = ["push"]
 shell = []
 
 [host.phone]
 root = "/data/data/com.termux/files/usr"
 ```
 
-`default` (and `[host.<name>].default`) accepts operations (`push`,
+`tasks` (and `[host.<name>].tasks`) accepts operations (`push`,
 `run <tool> [args...]`, `rollback [run]`, `runs`) as command strings or argv
 arrays (for example `["run", "update", "--msg", "two words"]`), executed in
 order for each target host. `[host.<name>].state`, `[host.<name>].ignore`,

@@ -1291,8 +1291,8 @@ class CinchE2ETest(unittest.TestCase):
         self.assertIn("cinch: alpha: running whoami-host", all_run.stderr)
         self.assertIn("cinch: beta: running whoami-host", all_run.stderr)
 
-    def test_default_operations(self):
-        """default and [host.<name>].default run configured operations per host when no subcommand is given."""
+    def test_tasks_operations(self):
+        """tasks and [host.<name>].tasks run configured operations per host when no subcommand is given."""
         alpha_root = self.tmp / "alpha-root"
         beta_root = self.tmp / "beta-root"
         alpha_root.mkdir()
@@ -1327,7 +1327,7 @@ class CinchE2ETest(unittest.TestCase):
             mode=0o755,
         )
 
-        # without default in cinch.toml, bare cinch errors clearly
+        # without tasks in cinch.toml, bare cinch errors clearly
         write_text(
             self.repo / "cinch.toml",
             (
@@ -1338,16 +1338,16 @@ class CinchE2ETest(unittest.TestCase):
                 f'[host.beta]\nroot = "{beta_root}"\n'
             ),
         )
-        no_default = self.run_cinch([], use_root=False, check=False)
-        self.assertNotEqual(no_default.returncode, 0)
-        self.assertIn("default", no_default.stderr)
+        no_tasks = self.run_cinch([], use_root=False, check=False)
+        self.assertNotEqual(no_tasks.returncode, 0)
+        self.assertIn("tasks", no_tasks.stderr)
 
-        # default supports both command strings and argv arrays (preserving spaces in args)
+        # tasks supports both command strings and argv arrays (preserving spaces in args)
         write_text(
             self.repo / "cinch.toml",
             (
                 'hosts = ["alpha", "beta"]\n'
-                'default = ["push", ["run", "update", "--msg", "two words"]]\n'
+                'tasks = ["push", ["run", "update", "--msg", "two words"]]\n'
                 'layers = ["common", "hosts/{host}"]\n'
                 'state = "var/lib/cinch"\n'
                 f'[host.alpha]\nroot = "{alpha_root}"\n'
@@ -1391,17 +1391,17 @@ class CinchE2ETest(unittest.TestCase):
         self.assertEqual((beta_root / "etc/marker").read_text(), "v1\n")
         self.assertEqual(log.read_text().splitlines(), ["alpha:push:DRY=1:BATCH=0"])
 
-        # [host.<name>].default overrides global default; -H limits hosts
+        # [host.<name>].tasks overrides global tasks; -H limits hosts
         log.unlink()
         write_text(
             self.repo / "cinch.toml",
             (
                 'hosts = ["alpha", "beta"]\n'
-                'default = ["push", "run update --all"]\n'
+                'tasks = ["push", "run update --all"]\n'
                 'layers = ["common", "hosts/{host}"]\n'
                 'state = "var/lib/cinch"\n'
                 f'[host.alpha]\nroot = "{alpha_root}"\n'
-                f'[host.beta]\nroot = "{beta_root}"\ndefault = ["push"]\n'
+                f'[host.beta]\nroot = "{beta_root}"\ntasks = ["push"]\n'
             ),
         )
         self.run_cinch(["-y"], use_root=False)
@@ -1416,7 +1416,7 @@ class CinchE2ETest(unittest.TestCase):
             ],
         )
 
-        # -H with default runs only on the requested subset
+        # -H with tasks runs only on the requested subset
         log.unlink()
         self.run_cinch(["-y", "-H", "alpha"], use_root=False)
         self.assertEqual(
@@ -1430,7 +1430,7 @@ class CinchE2ETest(unittest.TestCase):
             self.repo / "cinch.toml",
             (
                 'hosts = ["alpha", "beta"]\n'
-                'default = ["run update --fail-alpha"]\n'
+                'tasks = ["run update --fail-alpha"]\n'
                 'layers = ["common", "hosts/{host}"]\n'
                 'state = "var/lib/cinch"\n'
                 f'[host.alpha]\nroot = "{alpha_root}"\n'
@@ -1444,7 +1444,7 @@ class CinchE2ETest(unittest.TestCase):
             ["alpha:update:DRY=0:BATCH=1:MARKER=yes:ARGC=1:ARGS=--fail-alpha"],
         )
 
-        # [host.<name>].default without global default works for that host, fails cleanly if another target lacks one
+        # [host.<name>].tasks without global tasks works for that host, fails cleanly if another target lacks one
         write_text(
             self.repo / "cinch.toml",
             (
@@ -1452,7 +1452,7 @@ class CinchE2ETest(unittest.TestCase):
                 'layers = ["common", "hosts/{host}"]\n'
                 'state = "var/lib/cinch"\n'
                 f'[host.alpha]\nroot = "{alpha_root}"\n'
-                f'[host.beta]\nroot = "{beta_root}"\ndefault = ["runs"]\n'
+                f'[host.beta]\nroot = "{beta_root}"\ntasks = ["runs"]\n'
             ),
         )
         partial = self.run_cinch([], use_root=False, check=False)
@@ -1461,12 +1461,12 @@ class CinchE2ETest(unittest.TestCase):
         only_beta = self.run_cinch(["-H", "beta"], use_root=False)
         self.assertEqual(len(only_beta.stdout.splitlines()), 2)
 
-        # default supports rollback as well
+        # tasks supports rollback as well
         write_text(
             self.repo / "cinch.toml",
             (
                 'hosts = ["alpha", "beta"]\n'
-                'default = ["rollback"]\n'
+                'tasks = ["rollback"]\n'
                 'layers = ["common", "hosts/{host}"]\n'
                 'state = "var/lib/cinch"\n'
                 f'[host.alpha]\nroot = "{alpha_root}"\n'
@@ -1478,23 +1478,25 @@ class CinchE2ETest(unittest.TestCase):
         self.assertEqual((beta_root / "etc/marker").read_text(), "v1\n")
 
     def test_toml_config_validation(self):
-        """invalid cinch.toml syntax, unknown fields, and bad default entries fail at config parse time."""
+        """invalid cinch.toml syntax, unknown fields, and bad tasks entries fail at config parse time."""
         bad_configs = [
             "not valid toml ===\n",
             'unknown_key = "nope"\n',
             '[host.alpha]\nunknown_key = "nope"\n',
-            'hosts = ["alpha"]\ndefault = []\n',
-            'hosts = ["alpha"]\ndefault = [""]\n',
-            'hosts = ["alpha"]\ndefault = [[]]\n',
-            'hosts = ["alpha"]\ndefault = ["bogus"]\n',
-            'hosts = ["alpha"]\ndefault = ["push extra"]\n',
-            'hosts = ["alpha"]\ndefault = ["run"]\n',
-            'hosts = ["alpha"]\ndefault = ["run ../escape"]\n',
-            'hosts = ["alpha"]\ndefault = [["run", "../escape"]]\n',
-            'hosts = ["alpha"]\ndefault = ["runs extra"]\n',
-            'hosts = ["alpha"]\ndefault = ["rollback r1 r2"]\n',
-            'hosts = ["alpha"]\ndefault = [["rollback", ""]]\n',
-            '[host."bad/host"]\ndefault = ["push"]\n',
+            'hosts = ["alpha"]\ndefault = ["push"]\n',
+            'hosts = ["alpha"]\n[host.alpha]\ndefault = ["push"]\n',
+            'hosts = ["alpha"]\ntasks = []\n',
+            'hosts = ["alpha"]\ntasks = [""]\n',
+            'hosts = ["alpha"]\ntasks = [[]]\n',
+            'hosts = ["alpha"]\ntasks = ["bogus"]\n',
+            'hosts = ["alpha"]\ntasks = ["push extra"]\n',
+            'hosts = ["alpha"]\ntasks = ["run"]\n',
+            'hosts = ["alpha"]\ntasks = ["run ../escape"]\n',
+            'hosts = ["alpha"]\ntasks = [["run", "../escape"]]\n',
+            'hosts = ["alpha"]\ntasks = ["runs extra"]\n',
+            'hosts = ["alpha"]\ntasks = ["rollback r1 r2"]\n',
+            'hosts = ["alpha"]\ntasks = [["rollback", ""]]\n',
+            '[host."bad/host"]\ntasks = ["push"]\n',
             'env = ["1INVALID"]\n',
             'state = "../escape"\n',
         ]
@@ -1849,8 +1851,8 @@ class CinchE2ETest(unittest.TestCase):
             self.assertEqual((self.root / "etc/bb-b.conf").read_text(), "b\n")
             self.assertEqual((self.root / "etc/bb-div.conf").read_text(), "bb-orig\n")
 
-    def test_default_operations_single_stage_sync_and_ssh(self):
-        """multi-op default stages once, syncs once, and chains all host commands in a single ssh call."""
+    def test_tasks_operations_single_stage_sync_and_ssh(self):
+        """multi-op tasks stages once, syncs once, and chains all host commands in a single ssh call."""
         ssh_log = self.tmp / "ssh-calls.log"
         ev_log = self.tmp / "batch-events.log"
         counting_ssh = self.tmp / "ssh-count"
@@ -1881,7 +1883,7 @@ class CinchE2ETest(unittest.TestCase):
             self.repo / "cinch.toml",
             (
                 'hosts = ["alpha"]\n'
-                'default = ["push", "run update", "run health --quick"]\n'
+                'tasks = ["push", "run update", "run health --quick"]\n'
                 'layers = ["common", "hosts/{host}"]\n'
                 'state = "var/lib/cinch"\n'
             ),
@@ -1901,13 +1903,13 @@ class CinchE2ETest(unittest.TestCase):
             ["push:etc/marker", "update:BATCH=1", "health:ARGS=--quick"],
         )
 
-        # non-staging default (runs + rollback) uses 1 ssh call total and 0 stages/syncs
+        # non-staging tasks (runs + rollback) uses 1 ssh call total and 0 stages/syncs
         ssh_log.unlink()
         write_text(
             self.repo / "cinch.toml",
             (
                 'hosts = ["alpha"]\n'
-                'default = ["runs", "rollback"]\n'
+                'tasks = ["runs", "rollback"]\n'
                 'layers = ["common", "hosts/{host}"]\n'
                 'state = "var/lib/cinch"\n'
             ),
@@ -2388,7 +2390,7 @@ class CinchE2ETest(unittest.TestCase):
         write_text(
             self.repo / "cinch.toml",
             'hosts = ["alpha", "beta"]\n'
-            'default = ["run ok1", "run boom", "run ok2"]\n'
+            'tasks = ["run ok1", "run boom", "run ok2"]\n'
             'layers = ["common", "hosts/{host}"]\n',
         )
         for name in ("ok1", "ok2"):

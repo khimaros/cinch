@@ -144,7 +144,7 @@ fn run() -> Result<(), String> {
     };
 
     match cli.command {
-        None => cmd_default(&ctx, &cli.hosts),
+        None => cmd_tasks(&ctx, &cli.hosts),
         Some(Command::Push) => {
             let hosts = resolve_hosts(&cfg, &cli.hosts)?;
             run_hosts(&hosts, ctx.keep_going, |host| {
@@ -227,23 +227,23 @@ fn cmd_shell(
     run_interactive_shell(&target, argv, ctx.dry_run)
 }
 
-fn cmd_default(ctx: &ExecCtx, cli_hosts: &[String]) -> Result<(), String> {
-    if ctx.cfg.default.is_none() && ctx.cfg.host_defaults.is_empty() {
+fn cmd_tasks(ctx: &ExecCtx, cli_hosts: &[String]) -> Result<(), String> {
+    if ctx.cfg.tasks.is_none() && ctx.cfg.host_tasks.is_empty() {
         return Err(
-            "no subcommand given (pass a subcommand or set 'default = [...]' in cinch.toml)"
+            "no subcommand given (pass a subcommand or set 'tasks = [...]' in cinch.toml)"
                 .to_string(),
         );
     }
     let hosts = resolve_hosts(ctx.cfg, cli_hosts)?;
     for host in &hosts {
-        let Some(ops) = ctx.cfg.default_for(host) else {
+        let Some(ops) = ctx.cfg.tasks_for(host) else {
             return Err(format!(
-                "no default operations configured for host '{host}' \
-                 (set 'default' or '[host.{host}].default' in cinch.toml)"
+                "no tasks configured for host '{host}' \
+                 (set 'tasks' or '[host.{host}].tasks' in cinch.toml)"
             ));
         };
         if hosts.len() > 1
-            && !ctx.cfg.host_defaults.contains_key(host)
+            && !ctx.cfg.host_tasks.contains_key(host)
             && ops
                 .iter()
                 .any(|op| matches!(op, Operation::Rollback { run: Some(_) }))
@@ -253,7 +253,7 @@ fn cmd_default(ctx: &ExecCtx, cli_hosts: &[String]) -> Result<(), String> {
     }
     let show_host = hosts.len() > 1;
     run_hosts(&hosts, ctx.keep_going, |host| {
-        let ops = ctx.cfg.default_for(host).unwrap();
+        let ops = ctx.cfg.tasks_for(host).unwrap();
         exec_host_ops(ctx, host, ops, show_host)
     })
 }

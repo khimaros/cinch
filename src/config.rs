@@ -26,8 +26,8 @@ pub enum Operation {
 
 pub struct Config {
     pub hosts: Vec<String>,
-    pub default: Option<Vec<Operation>>,
-    pub host_defaults: BTreeMap<String, Vec<Operation>>,
+    pub tasks: Option<Vec<Operation>>,
+    pub host_tasks: BTreeMap<String, Vec<Operation>>,
     pub layers: Vec<String>,
     pub host_layers: BTreeMap<String, Vec<String>>,
     pub env: Vec<String>,
@@ -49,7 +49,7 @@ pub struct Config {
 struct RawConfig {
     #[serde(default)]
     hosts: Vec<String>,
-    default: Option<Vec<RawOperation>>,
+    tasks: Option<Vec<RawOperation>>,
     layers: Option<Vec<String>>,
     #[serde(default)]
     env: Vec<String>,
@@ -68,7 +68,7 @@ struct RawConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawHostConfig {
-    default: Option<Vec<RawOperation>>,
+    tasks: Option<Vec<RawOperation>>,
     layers: Option<Vec<String>>,
     root: Option<String>,
     state: Option<String>,
@@ -117,11 +117,11 @@ impl Config {
             .unwrap_or(&self.state)
     }
 
-    /// resolve default operations for a host, falling back to global default.
-    pub fn default_for(&self, host: &str) -> Option<&[Operation]> {
-        self.host_defaults
+    /// resolve tasks for a host, falling back to top-level tasks.
+    pub fn tasks_for(&self, host: &str) -> Option<&[Operation]> {
+        self.host_tasks
             .get(host)
-            .or(self.default.as_ref())
+            .or(self.tasks.as_ref())
             .map(Vec::as_slice)
     }
 
@@ -160,8 +160,8 @@ fn parse_config(text: &str, path: &Path) -> Result<Config, String> {
             return Err(format!("{}: invalid env var name '{name}'", path.display()));
         }
     }
-    let default = raw
-        .default
+    let tasks = raw
+        .tasks
         .map(|ops| parse_operations_list(ops, path))
         .transpose()?;
     let root = match raw.root {
@@ -176,8 +176,8 @@ fn parse_config(text: &str, path: &Path) -> Result<Config, String> {
     let shell = raw.shell.map(parse_command_tokens).unwrap_or_default();
     let mut cfg = Config {
         hosts: raw.hosts,
-        default,
-        host_defaults: BTreeMap::new(),
+        tasks,
+        host_tasks: BTreeMap::new(),
         layers: raw
             .layers
             .unwrap_or_else(|| DEFAULT_LAYERS.iter().map(|s| (*s).to_string()).collect()),
@@ -208,8 +208,8 @@ fn apply_host_config(
     path: &Path,
 ) -> Result<(), String> {
     validate_host(&host).map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Some(ops) = hc.default {
-        cfg.host_defaults
+    if let Some(ops) = hc.tasks {
+        cfg.host_tasks
             .insert(host.clone(), parse_operations_list(ops, path)?);
     }
     if let Some(layers) = hc.layers {
@@ -297,7 +297,7 @@ fn parse_operations_list(
     path: &Path,
 ) -> Result<Vec<Operation>, String> {
     if raw_ops.is_empty() {
-        return Err(format!("{}: default cannot be empty", path.display()));
+        return Err(format!("{}: tasks cannot be empty", path.display()));
     }
     let mut ops = Vec::with_capacity(raw_ops.len());
     for raw in raw_ops {
@@ -309,7 +309,7 @@ fn parse_operations_list(
 
 fn parse_operation(tokens: &[String], path: &Path) -> Result<Operation, String> {
     let Some((cmd, rest)) = tokens.split_first() else {
-        return Err(format!("{}: empty default operation", path.display()));
+        return Err(format!("{}: empty task", path.display()));
     };
     match cmd.as_str() {
         "push" => {
@@ -353,9 +353,6 @@ fn parse_operation(tokens: &[String], path: &Path) -> Result<Operation, String> 
             }
             Ok(Operation::Runs)
         }
-        _ => Err(format!(
-            "{}: unknown default operation '{cmd}'",
-            path.display()
-        )),
+        _ => Err(format!("{}: unknown task '{cmd}'", path.display())),
     }
 }

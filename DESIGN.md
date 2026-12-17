@@ -63,9 +63,9 @@ TOML config parsed with `toml` + `serde` (R18). unknown keys are rejected.
 # default target hosts when --hosts / -H is omitted
 hosts = ["web", "db"]
 
-# default operations when cinch is invoked with no subcommand, executed in order
-# per host; each entry is a command string or argv array (also supports [host.<name>].default)
-default = ["push", "run update"]
+# default tasks when cinch is invoked with no subcommand, executed in order
+# per host; each entry is a command string or argv array (also supports [host.<name>].tasks)
+tasks = ["push", "run update"]
 
 # layers merged in order for each host, later wins. {host} is the host name.
 # missing layer directories are skipped
@@ -98,7 +98,7 @@ shell = ["screen", "-x", "-R", "-S", "control"]
 # per-host overrides live under [host.<name>]
 [host.router]
 layers = ["common", "groups/openwrt", "hosts/{host}"]
-default = ["push"]
+tasks = ["push"]
 shell = []
 
 [host.phone]
@@ -378,7 +378,7 @@ cinch [-C repo] [-n] [-H host] shell [host] [-- cmd...]
 ```
 
 invoking `cinch` without a subcommand executes the operations configured in
-`default` (or `[host.<name>].default`) per target host, supporting `push`,
+`tasks` (or `[host.<name>].tasks`) per target host, supporting `push`,
 `run <tool> [args...]`, `rollback [run]`, and `runs` (each as a command string
 or argv array). multiple operations for the same host stage and sync once (only
 when the list contains a `push` or `run`) and chain all host commands with `&&`
