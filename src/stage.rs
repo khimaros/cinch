@@ -31,9 +31,14 @@ const BLOB_OWNERS_FILE: &str = "blob_owners";
 const MANIFEST_FILE: &str = "manifest";
 const HOST_SCRIPT_NAME: &str = "cinch-host";
 const HOST_SCRIPT: &str = include_str!("cinch-host");
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
 const RESERVED_ENV: &[&str] = &[
     "CINCH_DRYRUN",
     "CINCH_BATCH",
+    "CINCH_VERBOSE",
+    "CINCH_FORCE",
     "ROOT",
     "HOST",
     "CHANGED",
@@ -75,6 +80,7 @@ pub fn build_stage(
     root: &str,
     stage_dir: &Path,
     include_blobs: bool,
+    verbose: bool,
 ) -> Result<(), String> {
     prepare_private_dir(stage_dir)?;
     let files_dir = stage_dir.join("files");
@@ -100,6 +106,9 @@ pub fn build_stage(
         let layer = repo.join(&layer_rel);
         if !layer.is_dir() {
             continue;
+        }
+        if verbose {
+            eprintln!("cinch: {host}: staging layer {layer_rel}");
         }
         let added = merge_optional_tree(
             repo,
@@ -623,6 +632,19 @@ fn resolve_blob_dest(raw: &str, src: &Path, file: &Path, line_no: usize) -> Resu
     Ok(dest)
 }
 
+/// format a byte count as a compact lowercase human-readable size.
+pub fn format_size(bytes: u64) -> String {
+    if bytes >= GIB {
+        format!("{:.1} gib", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} mib", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} kib", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} b")
+    }
+}
+
 fn stage_blobs(
     host: &str,
     stage_dir: &Path,
@@ -644,13 +666,17 @@ fn stage_blobs(
                 "layer conflict on '{rel}': blob conflicts with overlay or diverted path"
             ));
         }
+        let meta = fs::metadata(src).map_err(|e| format!("cannot stat {}: {e}", src.display()))?;
+        eprintln!(
+            "cinch: {host}: staging blob {rel} ({})",
+            format_size(meta.len())
+        );
         let dst = blobs_dir.join(rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
         copy_file_private(src, &dst)?;
-        let meta = fs::metadata(src).map_err(|e| format!("cannot stat {}: {e}", src.display()))?;
         let is_exec = (meta.mode() & 0o111) != 0;
         let resolved = resolve_perm(rel, is_exec, rules);
         if resolved.owner != DEFAULT_OWNER || resolved.group != DEFAULT_GROUP {

@@ -16,14 +16,17 @@ use clap::{Parser, Subcommand};
 use config::{validate_host, validate_tool, Config, Operation};
 use stage::{build_stage, cache_stage_dir, cleanup_stage_dir};
 use transport::{
-    host_shell_cmd, run_shell_on_host, runs_shell_cmd, send_stage, shell_quote, PREVIEW_SUBDIR,
-    STAGE_SUBDIR,
+    host_shell_cmd, local_hostname, run_interactive_shell, run_shell_on_host, runs_shell_cmd,
+    send_stage, shell_quote, PREVIEW_SUBDIR, STAGE_SUBDIR,
 };
 
 const DEFAULT_REPO: &str = ".";
 const DRYRUN_ENV: &str = "CINCH_DRYRUN";
 const BATCH_ENV: &str = "CINCH_BATCH";
 const NO_BLOBS_ENV: &str = "CINCH_NO_BLOBS";
+const KEEP_GOING_ENV: &str = "CINCH_KEEP_GOING";
+const VERBOSE_ENV: &str = "CINCH_VERBOSE";
+const FORCE_ENV: &str = "CINCH_FORCE";
 
 #[derive(Parser)]
 #[command(
@@ -51,6 +54,18 @@ struct Cli {
     /// skip per-layer blobs manifests (for pushing configs without local build artifacts)
     #[arg(long = "no-blobs", global = true)]
     no_blobs: bool,
+
+    /// continue running remaining operations and hosts after a failure
+    #[arg(short = 'k', long = "keep-going", global = true)]
+    keep_going: bool,
+
+    /// stream rsync progress and verbose output directly
+    #[arg(short = 'v', long = "verbose", global = true)]
+    verbose: bool,
+
+    /// override safety or drain gates in hooks and tools (sets CINCH_FORCE=1)
+    #[arg(short = 'f', long = "force", global = true)]
+    force: bool,
 
     /// target hosts (comma-separated or repeatable; defaults to hosts in cinch.toml)
     #[arg(short = 'H', long = "hosts", value_delimiter = ',', global = true)]
@@ -82,6 +97,16 @@ enum Command {
     Rollback { run: Option<String> },
     /// list recorded push runs on target hosts
     Runs,
+    /// list target hosts resolved from cinch.toml or --hosts
+    Hosts,
+    /// open an interactive shell on a host (local via sudo, remote via ssh)
+    Shell {
+        /// target host (defaults to the local host)
+        host: Option<String>,
+        /// command override to run instead of configured shell
+        #[arg(last = true, allow_hyphen_values = true, value_name = "CMD...")]
+        cmd: Vec<String>,
+    },
 }
 
 struct ExecCtx<'a> {
@@ -91,6 +116,9 @@ struct ExecCtx<'a> {
     dry_run: bool,
     batch: bool,
     no_blobs: bool,
+    keep_going: bool,
+    verbose: bool,
+    force: bool,
 }
 
 fn main() {
@@ -110,15 +138,18 @@ fn run() -> Result<(), String> {
         dry_run: cli.dry_run || env::var(DRYRUN_ENV).ok().as_deref() == Some("1"),
         batch: cli.yes || env::var(BATCH_ENV).ok().as_deref() == Some("1"),
         no_blobs: cli.no_blobs || env::var(NO_BLOBS_ENV).ok().as_deref() == Some("1"),
+        keep_going: cli.keep_going || env::var(KEEP_GOING_ENV).ok().as_deref() == Some("1"),
+        verbose: cli.verbose || env::var(VERBOSE_ENV).ok().as_deref() == Some("1"),
+        force: cli.force || env::var(FORCE_ENV).ok().as_deref() == Some("1"),
     };
 
     match cli.command {
         None => cmd_default(&ctx, &cli.hosts),
         Some(Command::Push) => {
-            for host in resolve_hosts(&cfg, &cli.hosts)? {
-                exec_host_ops(&ctx, &host, &[Operation::Push], false)?;
-            }
-            Ok(())
+            let hosts = resolve_hosts(&cfg, &cli.hosts)?;
+            run_hosts(&hosts, ctx.keep_going, |host| {
+                exec_host_ops(&ctx, host, &[Operation::Push], false)
+            })
         }
         Some(Command::Run { args }) => {
             let hosts = resolve_hosts(&cfg, &cli.hosts)?;
@@ -127,16 +158,23 @@ fn run() -> Result<(), String> {
                 args: args[1..].to_vec(),
             };
             validate_tool(&args[0])?;
-            for host in &hosts {
-                exec_host_ops(&ctx, host, std::slice::from_ref(&op), false)?;
-            }
-            Ok(())
+            run_hosts(&hosts, ctx.keep_going, |host| {
+                exec_host_ops(&ctx, host, std::slice::from_ref(&op), false)
+            })
         }
         Some(Command::Stage { host, dir }) => {
             validate_host(&host)?;
             let root = cfg.root_for(&host, ctx.cli_root)?;
             eprintln!("cinch: {host}: staging");
-            build_stage(ctx.repo, &cfg, &host, &root, &dir, !ctx.no_blobs)
+            build_stage(
+                ctx.repo,
+                &cfg,
+                &host,
+                &root,
+                &dir,
+                !ctx.no_blobs,
+                ctx.verbose,
+            )
         }
         Some(Command::Rollback { run }) => {
             let hosts = resolve_hosts(&cfg, &cli.hosts)?;
@@ -144,20 +182,49 @@ fn run() -> Result<(), String> {
                 return Err("cannot specify a run id with multiple hosts".to_string());
             }
             let op = Operation::Rollback { run };
-            for host in &hosts {
-                exec_host_ops(&ctx, host, std::slice::from_ref(&op), false)?;
-            }
-            Ok(())
+            run_hosts(&hosts, ctx.keep_going, |host| {
+                exec_host_ops(&ctx, host, std::slice::from_ref(&op), false)
+            })
         }
         Some(Command::Runs) => {
             let hosts = resolve_hosts(&cfg, &cli.hosts)?;
             let show_host = hosts.len() > 1;
-            for host in &hosts {
-                exec_host_ops(&ctx, host, &[Operation::Runs], show_host)?;
+            run_hosts(&hosts, ctx.keep_going, |host| {
+                exec_host_ops(&ctx, host, &[Operation::Runs], show_host)
+            })
+        }
+        Some(Command::Hosts) => {
+            for host in resolve_hosts(&cfg, &cli.hosts)? {
+                println!("{host}");
             }
             Ok(())
         }
+        Some(Command::Shell { host, cmd }) => cmd_shell(&ctx, &cli.hosts, host, &cmd),
     }
+}
+
+fn cmd_shell(
+    ctx: &ExecCtx,
+    cli_hosts: &[String],
+    pos_host: Option<String>,
+    cmd_override: &[String],
+) -> Result<(), String> {
+    let target = match (pos_host, cli_hosts) {
+        (Some(_), h) if !h.is_empty() => {
+            return Err("specify a host either positionally or with --hosts, not both".to_string());
+        }
+        (Some(h), _) => h,
+        (None, [h]) => h.clone(),
+        (None, h) if h.len() > 1 => return Err("shell targets a single host".to_string()),
+        (None, _) => local_hostname()?,
+    };
+    validate_host(&target)?;
+    let argv = if cmd_override.is_empty() {
+        ctx.cfg.shell_for(&target)
+    } else {
+        cmd_override
+    };
+    run_interactive_shell(&target, argv, ctx.dry_run)
 }
 
 fn cmd_default(ctx: &ExecCtx, cli_hosts: &[String]) -> Result<(), String> {
@@ -185,11 +252,42 @@ fn cmd_default(ctx: &ExecCtx, cli_hosts: &[String]) -> Result<(), String> {
         }
     }
     let show_host = hosts.len() > 1;
-    for host in &hosts {
+    run_hosts(&hosts, ctx.keep_going, |host| {
         let ops = ctx.cfg.default_for(host).unwrap();
-        exec_host_ops(ctx, host, ops, show_host)?;
+        exec_host_ops(ctx, host, ops, show_host)
+    })
+}
+
+fn run_hosts<F>(hosts: &[String], keep_going: bool, mut f: F) -> Result<(), String>
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
+    let mut failures = Vec::new();
+    for host in hosts {
+        if let Err(err) = f(host) {
+            if !keep_going {
+                return Err(err);
+            }
+            eprintln!("cinch: {host}: {err}");
+            failures.push(host.as_str());
+        }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("failed on host(s): {}", failures.join(", ")))
+    }
+}
+
+fn join_shell_steps(steps: &[String], keep_going: bool) -> String {
+    if !keep_going || steps.len() <= 1 {
+        return steps.join(" && ");
+    }
+    let body: Vec<String> = steps
+        .iter()
+        .map(|step| format!("{{ {step}; }} || cinch_rc=$?"))
+        .collect();
+    format!("cinch_rc=0; {}; exit \"$cinch_rc\"", body.join("; "))
 }
 
 /// execute one or more operations on a single host with at most one stage/sync and one shell session.
@@ -214,12 +312,27 @@ fn exec_host_ops(
     if needs_stage {
         let local_stage = cache_stage_dir(host)?;
         eprintln!("cinch: {host}: staging");
-        build_stage(ctx.repo, ctx.cfg, host, &root, &local_stage, include_blobs)?;
+        build_stage(
+            ctx.repo,
+            ctx.cfg,
+            host,
+            &root,
+            &local_stage,
+            include_blobs,
+            ctx.verbose,
+        )?;
         eprintln!("cinch: {host}: syncing");
         if local_stage.join("blobs").is_dir() {
             eprintln!("cinch: {host}: syncing blobs");
         }
-        let send_res = send_stage(host, &local_stage, &root, state, PREVIEW_SUBDIR);
+        let send_res = send_stage(
+            host,
+            &local_stage,
+            &root,
+            state,
+            PREVIEW_SUBDIR,
+            ctx.verbose,
+        );
         cleanup_stage_dir(&local_stage);
         send_res?;
     }
@@ -231,7 +344,7 @@ fn exec_host_ops(
         steps.push(step);
         interactive |= op_interactive;
     }
-    run_shell_on_host(host, &steps.join(" && "), interactive)
+    run_shell_on_host(host, &join_shell_steps(&steps, ctx.keep_going), interactive)
 }
 
 fn op_shell_step(
@@ -243,12 +356,18 @@ fn op_shell_step(
     show_host: bool,
 ) -> (String, bool) {
     let interactive = !ctx.dry_run && !ctx.batch;
-    let mut flags = Vec::with_capacity(4);
+    let mut flags = Vec::with_capacity(6);
     if ctx.dry_run {
         flags.push("-n");
     }
     if ctx.batch {
         flags.push("-y");
+    }
+    if ctx.verbose {
+        flags.push("-v");
+    }
+    if ctx.force {
+        flags.push("-f");
     }
     match op {
         Operation::Push => {

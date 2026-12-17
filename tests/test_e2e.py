@@ -2,12 +2,15 @@
 
 import grp
 import os
+import pty
 import pwd
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -132,6 +135,7 @@ class CinchE2ETest(unittest.TestCase):
         env["CINCH_SSH"] = str(self.ssh_stub)
         env.pop("CINCH_DRYRUN", None)
         env.pop("CINCH_BATCH", None)
+        env.pop("CINCH_VERBOSE", None)
         env.pop("DRYRUN", None)
         if extra_env:
             env.update(extra_env)
@@ -2125,8 +2129,15 @@ class CinchE2ETest(unittest.TestCase):
         # dry run previews blobs without binary diff spam, runs hooks with DRYRUN=1, leaves root untouched
         dry = self.run_cinch(["-n", "push"])
         self.assertIn("cinch: alpha: staging blobs", dry.stderr)
+        self.assertIn("cinch: alpha: staging blob usr/local/bin/aimbot (15 b)", dry.stderr)
+        self.assertIn("cinch: alpha: staging blob srv/hmux/images/hmux-v1.tar.gz (15 b)", dry.stderr)
         self.assertIn("cinch: alpha: syncing blobs", dry.stderr)
+        self.assertIn("cinch: alpha: syncing blob usr/local/bin/aimbot (15 b)", dry.stderr)
+        self.assertIn("cinch: alpha: syncing blob srv/hmux/images/hmux-v1.tar.gz (15 b)", dry.stderr)
+        self.assertIn("cinch: alpha: syncing blob usr/local/share/over.bin (2 b)", dry.stderr)
+        self.assertIn("cinch: alpha: syncing blob etc/secret/priv.bin (17 b)", dry.stderr)
         self.assertNotIn("cinch: alpha: installing blobs", dry.stderr)
+        self.assertNotIn("cinch: alpha: installing blob ", dry.stderr)
         self.assertIn("blob usr/local/bin/aimbot", dry.stdout)
         self.assertIn("blob srv/hmux/images/hmux-v1.tar.gz", dry.stdout)
         self.assertNotIn("\x7fELF", dry.stdout)
@@ -2140,8 +2151,15 @@ class CinchE2ETest(unittest.TestCase):
         hook_log.unlink()
         live = self.run_cinch(["-y", "push"])
         self.assertIn("cinch: alpha: staging blobs", live.stderr)
+        self.assertIn("cinch: alpha: staging blob usr/local/bin/aimbot (15 b)", live.stderr)
         self.assertIn("cinch: alpha: syncing blobs", live.stderr)
+        # blobs were already synced into preview/blobs during the preceding dry run
+        self.assertNotIn("cinch: alpha: syncing blob ", live.stderr)
         self.assertIn("cinch: alpha: installing blobs", live.stderr)
+        self.assertIn("cinch: alpha: installing blob usr/local/bin/aimbot", live.stderr)
+        self.assertIn("cinch: alpha: installing blob srv/hmux/images/hmux-v1.tar.gz", live.stderr)
+        self.assertIn("cinch: alpha: installing blob usr/local/share/over.bin", live.stderr)
+        self.assertIn("cinch: alpha: installing blob etc/secret/priv.bin", live.stderr)
         aimbot_dst = self.root / "usr/local/bin/aimbot"
         hmux_dst = self.root / "srv/hmux/images/hmux-v1.tar.gz"
         over_dst = self.root / "usr/local/share/over.bin"
@@ -2172,7 +2190,9 @@ class CinchE2ETest(unittest.TestCase):
         hook_log.unlink()
         again = self.run_cinch(["-y", "push"])
         self.assertEqual(again.stdout.strip(), "")
+        self.assertNotIn("cinch: alpha: syncing blob ", again.stderr)
         self.assertNotIn("cinch: alpha: installing blobs", again.stderr)
+        self.assertNotIn("cinch: alpha: installing blob ", again.stderr)
         self.assertFalse(hook_log.exists())
         self.assertFalse((state_dir / "preview/blobs/usr/local/bin/aimbot").exists())
 
@@ -2180,7 +2200,15 @@ class CinchE2ETest(unittest.TestCase):
         prod_link.unlink()
         prod_link.symlink_to(tb_v2.name)
         bin_v1.write_bytes(b"\x7fELF\x00aimbot-v2-updated\n")
-        self.run_cinch(["-y", "push"])
+        updated = self.run_cinch(["-y", "push"])
+        self.assertIn("cinch: alpha: syncing blob usr/local/bin/aimbot (23 b)", updated.stderr)
+        self.assertIn("cinch: alpha: syncing blob srv/hmux/images/hmux-v2.tar.gz (15 b)", updated.stderr)
+        self.assertNotIn("cinch: alpha: syncing blob usr/local/share/over.bin", updated.stderr)
+        self.assertNotIn("cinch: alpha: syncing blob etc/secret/priv.bin", updated.stderr)
+        self.assertIn("cinch: alpha: installing blob usr/local/bin/aimbot", updated.stderr)
+        self.assertIn("cinch: alpha: installing blob srv/hmux/images/hmux-v2.tar.gz", updated.stderr)
+        self.assertNotIn("cinch: alpha: installing blob usr/local/share/over.bin", updated.stderr)
+        self.assertNotIn("cinch: alpha: installing blob etc/secret/priv.bin", updated.stderr)
         self.assertEqual(aimbot_dst.read_bytes(), b"\x7fELF\x00aimbot-v2-updated\n")
         self.assertTrue((self.root / "srv/hmux/images/hmux-v2.tar.gz").exists())
         # previous tarball stays on host (blobs are not manifest-pruned)
@@ -2221,6 +2249,426 @@ class CinchE2ETest(unittest.TestCase):
         conflict = self.run_cinch(["-n", "push"], check=False)
         self.assertNotEqual(conflict.returncode, 0)
         self.assertIn("conflict", conflict.stderr.lower())
+
+    def test_blobs_progress_local_transport_and_sizes(self):
+        """local transport reports per-blob staging, syncing, and installing progress with human sizes."""
+        local_host = socket.gethostname().split(".")[0]
+        blobs_src = self.tmp / "local-blobs"
+        blobs_src.mkdir()
+        payload = blobs_src / "model.bin"
+        payload.write_bytes(b"x" * 2048)
+        write_text(
+            self.repo / f"hosts/{local_host}/blobs",
+            f"{payload} usr/local/share/model.bin\n",
+        )
+
+        first = self.run_cinch(
+            ["-y", "-H", local_host, "push"],
+            extra_env={"CINCH_SSH": "/nonexistent-ssh-binary"},
+        )
+        self.assertIn(f"cinch: {local_host}: staging blob usr/local/share/model.bin (2.0 kib)", first.stderr)
+        self.assertIn(f"cinch: {local_host}: syncing blob usr/local/share/model.bin (2.0 kib)", first.stderr)
+        self.assertIn(f"cinch: {local_host}: installing blob usr/local/share/model.bin", first.stderr)
+        self.assertEqual((self.root / "usr/local/share/model.bin").read_bytes(), b"x" * 2048)
+
+        second = self.run_cinch(
+            ["-y", "-H", local_host, "push"],
+            extra_env={"CINCH_SSH": "/nonexistent-ssh-binary"},
+        )
+        self.assertNotIn(f"cinch: {local_host}: syncing blob ", second.stderr)
+        self.assertNotIn(f"cinch: {local_host}: installing blob ", second.stderr)
+
+    def test_verbose_flag_streams_rsync_progress_and_env(self):
+        """-v/--verbose and CINCH_VERBOSE=1 stream rsync -v --progress and pass CINCH_VERBOSE to hooks/tools."""
+        blobs_src = self.tmp / "verbose-blobs"
+        blobs_src.mkdir()
+        blob = blobs_src / "v.bin"
+        blob.write_bytes(b"v" * 2048)
+
+        hook_log = self.tmp / "verbose-hook.log"
+        write_text(self.repo / "common/overlay/etc/v.conf", "v1\n")
+        write_text(
+            self.repo / "hosts/alpha/blobs",
+            f"{blob} usr/local/share/v.bin\n",
+        )
+        write_text(self.repo / "hosts/alpha/hooks", "etc/v.conf on-v\n")
+        write_text(
+            self.repo / "hosts/alpha/toolbox/on-v",
+            f"#!/bin/sh\nprintf 'VERBOSE=%s\\n' \"$CINCH_VERBOSE\" >> '{hook_log}'\n",
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "hosts/alpha/toolbox/check-v",
+            "#!/bin/sh\nprintf 'TOOL_VERBOSE=%s\\n' \"$CINCH_VERBOSE\"\n",
+            mode=0o755,
+        )
+
+        # verbose push streams rsync -v --progress directly, prints layers, and sets CINCH_VERBOSE=1
+        verb = self.run_cinch(["-v", "-y", "push"])
+        self.assertIn("cinch: alpha: staging layer common", verb.stderr)
+        self.assertIn("cinch: alpha: staging layer hosts/alpha", verb.stderr)
+        self.assertIn("sending incremental file list", verb.stdout)
+        self.assertIn("blobs/usr/local/share/v.bin", verb.stdout)
+        self.assertIn("100%", verb.stdout)
+        self.assertIn("sent ", verb.stdout)
+        self.assertEqual(hook_log.read_text().splitlines(), ["VERBOSE=1"])
+
+        # default non-verbose push suppresses rsync progress and sets CINCH_VERBOSE=0
+        hook_log.unlink()
+        write_text(self.repo / "common/overlay/etc/v.conf", "v2\n")
+        quiet = self.run_cinch(["-y", "push"])
+        self.assertNotIn("sending incremental file list", quiet.stdout)
+        self.assertNotIn("100%", quiet.stdout)
+        self.assertEqual(hook_log.read_text().splitlines(), ["VERBOSE=0"])
+
+        # verbose rollback restores cleanly and streams rsync progress
+        rb = self.run_cinch(["--verbose", "-y", "rollback"])
+        self.assertIn("100%", rb.stdout)
+        self.assertEqual((self.root / "etc/v.conf").read_text(), "v1\n")
+
+        # CINCH_VERBOSE=1 env var matches -v for cinch run
+        tool_quiet = self.run_cinch(["run", "check-v"])
+        self.assertIn("TOOL_VERBOSE=0", tool_quiet.stdout)
+        tool_verb = self.run_cinch(["run", "check-v"], extra_env={"CINCH_VERBOSE": "1"})
+        self.assertIn("TOOL_VERBOSE=1", tool_verb.stdout)
+        self.assertIn("sending incremental file list", tool_verb.stdout)
+
+        # local transport also streams rsync -v --progress
+        local_host = socket.gethostname().split(".")[0]
+        write_text(self.repo / f"hosts/{local_host}/overlay/etc/local-v.conf", "lv\n")
+        loc = self.run_cinch(
+            ["-v", "-y", "-H", local_host, "push"],
+            extra_env={"CINCH_SSH": "/nonexistent-ssh-binary"},
+        )
+        self.assertIn("sending incremental file list", loc.stdout)
+        self.assertIn("100%", loc.stdout)
+        self.assertEqual((self.root / "etc/local-v.conf").read_text(), "lv\n")
+
+    def test_force_flag_exports_cinch_force_env(self):
+        """-f/--force and CINCH_FORCE=1 propagate CINCH_FORCE=1 to hooks and tools (default 0)."""
+        hook_log = self.tmp / "force-hook.log"
+        write_text(self.repo / "common/overlay/etc/f.conf", "f1\n")
+        write_text(self.repo / "common/hooks", "etc/f.conf check-f-hook\n")
+        write_text(
+            self.repo / "common/toolbox/check-f-hook",
+            f"#!/bin/sh\nprintf 'HOOK_FORCE=%s\\n' \"$CINCH_FORCE\" >> '{hook_log}'\n",
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "hosts/alpha/toolbox/check-f-tool",
+            "#!/bin/sh\nprintf 'TOOL_FORCE=%s\\n' \"$CINCH_FORCE\"\n",
+            mode=0o755,
+        )
+
+        # default push exports CINCH_FORCE=0
+        self.run_cinch(["-y", "push"])
+        self.assertEqual(hook_log.read_text().splitlines(), ["HOOK_FORCE=0"])
+
+        # -f push exports CINCH_FORCE=1 to hooks
+        hook_log.unlink()
+        write_text(self.repo / "common/overlay/etc/f.conf", "f2\n")
+        self.run_cinch(["-f", "-y", "push"])
+        self.assertEqual(hook_log.read_text().splitlines(), ["HOOK_FORCE=1"])
+
+        # --force rollback exports CINCH_FORCE=1 to hooks
+        hook_log.unlink()
+        self.run_cinch(["--force", "-y", "rollback"])
+        self.assertEqual(hook_log.read_text().splitlines(), ["HOOK_FORCE=1"])
+
+        # cinch run respects default (0), -f (1), and CINCH_FORCE=1 env var
+        self.assertIn("TOOL_FORCE=0", self.run_cinch(["run", "check-f-tool"]).stdout)
+        self.assertIn("TOOL_FORCE=1", self.run_cinch(["-f", "run", "check-f-tool"]).stdout)
+        self.assertIn(
+            "TOOL_FORCE=1",
+            self.run_cinch(["run", "check-f-tool"], extra_env={"CINCH_FORCE": "1"}).stdout,
+        )
+
+    def test_keep_going_continues_across_operations_and_hosts(self):
+        log = self.tmp / "keep-going.log"
+        write_text(
+            self.repo / "cinch.toml",
+            'hosts = ["alpha", "beta"]\n'
+            'default = ["run ok1", "run boom", "run ok2"]\n'
+            'layers = ["common", "hosts/{host}"]\n',
+        )
+        for name in ("ok1", "ok2"):
+            write_text(
+                self.repo / f"common/toolbox/{name}",
+                f"#!/bin/sh\nprintf '%s:{name}\\n' \"$HOST\" >> '{log}'\n",
+                mode=0o755,
+            )
+        write_text(
+            self.repo / "common/toolbox/boom",
+            f"#!/bin/sh\nprintf '%s:boom\\n' \"$HOST\" >> '{log}'\n"
+            '[ "$HOST" = "alpha" ] && exit 1\n'
+            "exit 0\n",
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "common/toolbox/echo-args",
+            "#!/bin/sh\nprintf 'args:%s\\n' \"$*\"\n",
+            mode=0o755,
+        )
+
+        # strict default stops at first failing step on first failing host
+        strict = self.run_cinch(["-y"], check=False)
+        self.assertNotEqual(strict.returncode, 0)
+        self.assertEqual(log.read_text().splitlines(), ["alpha:ok1", "alpha:boom"])
+
+        # -k runs remaining steps on alpha AND continues to beta, exiting non-zero
+        log.unlink()
+        kept = self.run_cinch(["-y", "-k"], check=False)
+        self.assertNotEqual(kept.returncode, 0)
+        self.assertIn("failed on host(s): alpha", kept.stderr)
+        self.assertEqual(
+            log.read_text().splitlines(),
+            [
+                "alpha:ok1",
+                "alpha:boom",
+                "alpha:ok2",
+                "beta:ok1",
+                "beta:boom",
+                "beta:ok2",
+            ],
+        )
+
+        # CINCH_KEEP_GOING=1 works across hosts for `cinch run` too
+        log.unlink()
+        env_kept = self.run_cinch(
+            ["-y", "run", "boom"],
+            extra_env={"CINCH_KEEP_GOING": "1"},
+            check=False,
+        )
+        self.assertNotEqual(env_kept.returncode, 0)
+        self.assertIn("failed on host(s): alpha", env_kept.stderr)
+        self.assertEqual(log.read_text().splitlines(), ["alpha:boom", "beta:boom"])
+
+        # --keep-going exits 0 when every targeted host succeeds
+        log.unlink()
+        ok = self.run_cinch(["-y", "--keep-going", "-H", "beta"])
+        self.assertEqual(ok.returncode, 0)
+        self.assertEqual(
+            log.read_text().splitlines(),
+            ["beta:ok1", "beta:boom", "beta:ok2"],
+        )
+
+        # tool-level --keep-going / -k after `run <tool>` passes through to the tool
+        pass_through = self.run_cinch(["-H", "alpha", "run", "echo-args", "--keep-going", "-k"])
+        self.assertIn("args:--keep-going -k", pass_through.stdout)
+
+    def test_hosts_and_shell_subcommands(self):
+        local = socket.gethostname().split(".", 1)[0]
+        ssh_log = self.tmp / "shell-ssh.log"
+        fake_ssh = self.tmp / "shell-fake-ssh"
+        write_text(
+            fake_ssh,
+            f"#!/bin/sh\nprintf 'ARG:%s\\n' \"$@\" > '{ssh_log}'\n",
+            mode=0o755,
+        )
+        local_marker = self.tmp / "local-shell.log"
+        local_bin = self.tmp / "local-shell-cmd"
+        write_text(
+            local_bin,
+            f"#!/bin/sh\nprintf 'LOCAL:%s\\n' \"$*\" > '{local_marker}'\n",
+            mode=0o755,
+        )
+
+        write_text(
+            self.repo / "cinch.toml",
+            f'hosts = ["{local}", "alpha", "router"]\n'
+            'layers = ["common", "hosts/{host}"]\n'
+            'shell = ["screen", "-x", "-R", "-S", "control"]\n'
+            "\n"
+            "[host.router]\n"
+            "shell = []\n"
+            "\n"
+            "[host.custom]\n"
+            'shell = "tmux attach -t main"\n'
+            "\n"
+            f"[host.{local}]\n"
+            f'shell = ["{local_bin}", "-x", "control"]\n',
+        )
+
+        # cinch hosts prints resolved hosts one per line and honors -H
+        all_hosts = self.run_cinch(["hosts"])
+        self.assertEqual(all_hosts.stdout.splitlines(), [local, "alpha", "router"])
+        subset = self.run_cinch(["-H", "alpha,custom", "hosts"])
+        self.assertEqual(subset.stdout.splitlines(), ["alpha", "custom"])
+
+        # remote shell runs configured command via CINCH_SSH
+        self.run_cinch(["shell", "alpha"], extra_env={"CINCH_SSH": str(fake_ssh)})
+        self.assertEqual(
+            ssh_log.read_text().splitlines(),
+            ["ARG:alpha", "ARG:'screen' '-x' '-R' '-S' 'control'"],
+        )
+
+        # per-host shell = [] clears global shell to a plain login shell
+        ssh_log.unlink()
+        self.run_cinch(["shell", "router"], extra_env={"CINCH_SSH": str(fake_ssh)})
+        self.assertEqual(ssh_log.read_text().splitlines(), ["ARG:router"])
+
+        # string shell config splits into argv
+        ssh_log.unlink()
+        self.run_cinch(["-H", "custom", "shell"], extra_env={"CINCH_SSH": str(fake_ssh)})
+        self.assertEqual(
+            ssh_log.read_text().splitlines(),
+            ["ARG:custom", "ARG:'tmux' 'attach' '-t' 'main'"],
+        )
+
+        # trailing -- cmd overrides configured shell for a one-off command
+        ssh_log.unlink()
+        self.run_cinch(
+            ["shell", "alpha", "--", "htop", "-d", "10"],
+            extra_env={"CINCH_SSH": str(fake_ssh)},
+        )
+        self.assertEqual(
+            ssh_log.read_text().splitlines(),
+            ["ARG:alpha", "ARG:'htop' '-d' '10'"],
+        )
+
+        # no host arg defaults to local host and runs locally without ssh
+        self.run_cinch(["shell"], extra_env={"CINCH_SSH": str(fake_ssh)})
+        self.assertEqual(local_marker.read_text().strip(), "LOCAL:-x control")
+
+        # -n dry-run prints the command without running it (using default ssh when CINCH_SSH unset)
+        ssh_log.unlink()
+        dry = self.run_cinch(["-n", "shell", "alpha"], extra_env={"CINCH_SSH": ""})
+        self.assertIn("ssh -t alpha -- 'screen' '-x' '-R' '-S' 'control'", dry.stdout)
+        self.assertFalse(ssh_log.exists())
+
+        # errors on multiple hosts or specifying both positional host and -H
+        multi = self.run_cinch(["-H", "alpha,router", "shell"], check=False)
+        self.assertNotEqual(multi.returncode, 0)
+        both = self.run_cinch(["-H", "alpha", "shell", "router"], check=False)
+        self.assertNotEqual(both.returncode, 0)
+
+    def test_lock_pid_signal_cleanup_and_batch_pty(self):
+        """lock reports holder pid, HUP/INT/TERM clean lock, and batch remote runs allocate ssh -t on a tty."""
+        ready = self.tmp / "tool.ready"
+        write_text(self.repo / "common/overlay/etc/a", "a\n")
+        write_text(
+            self.repo / "common/toolbox/wait-sig",
+            f"#!/bin/sh\n: > '{ready}'\nexec sleep 30\n",
+            mode=0o755,
+        )
+        # initial push stages cinch-host under $STATE/stage
+        self.run_cinch(["-y", "push"])
+
+        # lock with pid file reports holder pid in both send_stage and offline cinch-host
+        lock_dir = self.root / STATE_REL / "lock"
+        lock_dir.mkdir(parents=True)
+        (lock_dir / "pid").write_text("424242\n")
+        blocked = self.run_cinch(["-y", "push"], check=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("pid 424242", blocked.stderr)
+
+        host_script = self.root / STATE_REL / "stage/cinch-host"
+        offline = subprocess.run(
+            ["sh", str(host_script), "--root", str(self.root), "-y", "push"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(offline.returncode, 0)
+        self.assertIn("pid 424242", offline.stderr)
+        (lock_dir / "pid").unlink()
+        lock_dir.rmdir()
+
+        # SIGHUP, SIGINT, and SIGTERM sent to cinch-host's process group clean up the lock
+        for sig, expected_rc in (
+            (signal.SIGHUP, 129),
+            (signal.SIGINT, 130),
+            (signal.SIGTERM, 143),
+        ):
+            if ready.exists():
+                ready.unlink()
+            proc = subprocess.Popen(
+                ["sh", str(host_script), "--root", str(self.root), "-y", "run", "wait-sig"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(ready.exists(), f"wait-sig did not start before {sig.name}")
+            self.assertTrue(lock_dir.is_dir(), f"lock missing while running before {sig.name}")
+            os.killpg(proc.pid, sig)
+            proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, expected_rc, f"wrong rc for {sig.name}")
+            self.assertFalse(lock_dir.exists(), f"lock leaked after {sig.name}")
+
+        # remote batch command allocates ssh -t when both stdin and stdout are a tty, not when piped
+        fake_bin = self.tmp / "pty-bin"
+        fake_bin.mkdir()
+        ssh_args_log = self.tmp / "ssh-pty-args.log"
+        fake_ssh = fake_bin / "ssh"
+        fake_ssh.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> '{ssh_args_log}'\n"
+            "if [ \"${1:-}\" = '-t' ]; then shift; fi\n"
+            "shift\n"
+            "exec sh -c \"$*\"\n"
+        )
+        fake_ssh.chmod(0o755)
+
+        env = os.environ.copy()
+        env["XDG_CACHE_HOME"] = str(self.cache)
+        env["PATH"] = f"{fake_bin}:{env['PATH']}"
+        env.pop("CINCH_SSH", None)
+        env.pop("CINCH_DRYRUN", None)
+        env.pop("CINCH_BATCH", None)
+        env.pop("CINCH_VERBOSE", None)
+
+        master, slave = pty.openpty()
+        try:
+            proc = subprocess.Popen(
+                [str(BIN_PATH), "-C", str(self.repo), "--root", str(self.root), "-y", "push"],
+                env=env,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                close_fds=True,
+            )
+            os.close(slave)
+            slave = -1
+            # drain pty output so child never blocks
+            while True:
+                try:
+                    chunk = os.read(master, 4096)
+                    if not chunk:
+                        break
+                except OSError:
+                    break
+            proc.wait(timeout=10)
+            self.assertEqual(proc.returncode, 0)
+        finally:
+            if slave >= 0:
+                os.close(slave)
+            os.close(master)
+
+        ssh_calls = ssh_args_log.read_text().splitlines()
+        self.assertTrue(
+            any(line.startswith("-t alpha ") for line in ssh_calls),
+            f"expected ssh -t for tty batch push, got: {ssh_calls}",
+        )
+
+        # piped stdout (non-tty) must not pass -t for batch runs
+        ssh_args_log.unlink()
+        piped = subprocess.run(
+            [str(BIN_PATH), "-C", str(self.repo), "--root", str(self.root), "-y", "runs"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(piped.returncode, 0)
+        piped_calls = ssh_args_log.read_text().splitlines()
+        self.assertFalse(
+            any(line.startswith("-t ") for line in piped_calls),
+            f"unexpected ssh -t on piped stdout: {piped_calls}",
+        )
 
 
 if __name__ == "__main__":

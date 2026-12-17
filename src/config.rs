@@ -40,6 +40,8 @@ pub struct Config {
     pub host_ignores: BTreeMap<String, Vec<IgnoreRule>>,
     pub gitignore: bool,
     pub host_gitignores: BTreeMap<String, bool>,
+    pub shell: Vec<String>,
+    pub host_shells: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +60,7 @@ struct RawConfig {
     ignore: Vec<String>,
     #[serde(default)]
     gitignore: bool,
+    shell: Option<RawOperation>,
     #[serde(default)]
     host: BTreeMap<String, RawHostConfig>,
 }
@@ -71,6 +74,7 @@ struct RawHostConfig {
     state: Option<String>,
     ignore: Option<Vec<String>>,
     gitignore: Option<bool>,
+    shell: Option<RawOperation>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +140,14 @@ impl Config {
             .copied()
             .unwrap_or(self.gitignore)
     }
+
+    /// resolve configured interactive shell command for a host (empty means login shell).
+    pub fn shell_for(&self, host: &str) -> &[String] {
+        self.host_shells
+            .get(host)
+            .map(Vec::as_slice)
+            .unwrap_or(&self.shell)
+    }
 }
 
 fn parse_config(text: &str, path: &Path) -> Result<Config, String> {
@@ -161,6 +173,7 @@ fn parse_config(text: &str, path: &Path) -> Result<Config, String> {
         None => DEFAULT_STATE.to_string(),
     };
     let ignore = parse_ignore_list(&raw.ignore, path)?;
+    let shell = raw.shell.map(parse_command_tokens).unwrap_or_default();
     let mut cfg = Config {
         hosts: raw.hosts,
         default,
@@ -179,6 +192,8 @@ fn parse_config(text: &str, path: &Path) -> Result<Config, String> {
         host_ignores: BTreeMap::new(),
         gitignore: raw.gitignore,
         host_gitignores: BTreeMap::new(),
+        shell,
+        host_shells: BTreeMap::new(),
     };
     for (host, hc) in raw.host {
         apply_host_config(&mut cfg, host, hc, path)?;
@@ -213,9 +228,19 @@ fn apply_host_config(
             .insert(host.clone(), parse_ignore_list(&ignore, path)?);
     }
     if let Some(gitignore) = hc.gitignore {
-        cfg.host_gitignores.insert(host, gitignore);
+        cfg.host_gitignores.insert(host.clone(), gitignore);
+    }
+    if let Some(shell) = hc.shell {
+        cfg.host_shells.insert(host, parse_command_tokens(shell));
     }
     Ok(())
+}
+
+fn parse_command_tokens(raw: RawOperation) -> Vec<String> {
+    match raw {
+        RawOperation::Command(s) => s.split_whitespace().map(str::to_string).collect(),
+        RawOperation::Argv(v) => v,
+    }
 }
 
 fn parse_ignore_list(patterns: &[String], path: &Path) -> Result<Vec<IgnoreRule>, String> {
@@ -276,10 +301,7 @@ fn parse_operations_list(
     }
     let mut ops = Vec::with_capacity(raw_ops.len());
     for raw in raw_ops {
-        let tokens: Vec<String> = match raw {
-            RawOperation::Command(s) => s.split_whitespace().map(str::to_string).collect(),
-            RawOperation::Argv(v) => v,
-        };
+        let tokens = parse_command_tokens(raw);
         ops.push(parse_operation(&tokens, path)?);
     }
     Ok(ops)

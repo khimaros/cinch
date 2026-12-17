@@ -33,8 +33,20 @@ else
     BATCH=0
 fi
 
+if [ "${CINCH_VERBOSE:-0}" = "1" ]; then
+    VERBOSE=1
+else
+    VERBOSE=0
+fi
+
+if [ "${CINCH_FORCE:-0}" = "1" ]; then
+    FORCE=1
+else
+    FORCE=0
+fi
+
 usage() {
-    printf 'cinch: usage: cinch-host [-n] [-y] [--root dir] push|rollback [run]|runs|run <tool> [args...]\n' >&2
+    printf 'cinch: usage: cinch-host [-n] [-y] [-v] [-f] [--root dir] push|rollback [run]|runs|run <tool> [args...]\n' >&2
     exit 2
 }
 
@@ -46,6 +58,14 @@ while [ "$#" -gt 0 ]; do
             ;;
         -y|--yes)
             BATCH=1
+            shift
+            ;;
+        -v|--verbose)
+            VERBOSE=1
+            shift
+            ;;
+        -f|--force)
+            FORCE=1
             shift
             ;;
         --root)
@@ -83,6 +103,14 @@ if [ "$MODE" = "push" ] || [ "$MODE" = "rollback" ]; then
                 ;;
             -y|--yes)
                 BATCH=1
+                shift
+                ;;
+            -v|--verbose)
+                VERBOSE=1
+                shift
+                ;;
+            -f|--force)
+                FORCE=1
                 shift
                 ;;
             *)
@@ -129,11 +157,28 @@ cleanup() {
         rm -rf "$LOCK_DIR"
     fi
 }
-trap cleanup EXIT INT TERM
+on_signal() {
+    rc=$1
+    cleanup
+    trap - EXIT
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 acquire_lock() {
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-        printf 'cinch: %s: host is locked (%s)\n' "$HOST" "$LOCK_DIR" >&2
+        holder=""
+        if [ -f "$LOCK_DIR/pid" ]; then
+            IFS= read -r holder < "$LOCK_DIR/pid" || holder=""
+        fi
+        if [ -n "$holder" ]; then
+            printf 'cinch: %s: host is locked (%s, pid %s)\n' "$HOST" "$LOCK_DIR" "$holder" >&2
+        else
+            printf 'cinch: %s: host is locked (%s)\n' "$HOST" "$LOCK_DIR" >&2
+        fi
         exit 1
     fi
     LOCK_HELD=1
@@ -204,6 +249,8 @@ run_rsync_sync() {
     set -- -i --relative --no-implied-dirs --checksum --perms --links --devices
     if [ -n "$dry_flag" ]; then
         set -- -n "$@"
+    elif [ "$VERBOSE" -eq 1 ]; then
+        set -- -v --progress "$@"
     fi
     if [ "$IS_ROOT" -eq 1 ]; then
         set -- "$@" --owner --group
@@ -219,6 +266,8 @@ run_rsync_backup() {
     set -- -dlptD --checksum --relative --no-implied-dirs
     if [ -n "$dry_flag" ]; then
         set -- -n -i "$@"
+    elif [ "$VERBOSE" -eq 1 ]; then
+        set -- -v --progress "$@"
     fi
     if [ "$IS_ROOT" -eq 1 ]; then
         set -- "$@" --owner --group
@@ -395,10 +444,14 @@ promote_stage() {
     fi
     mkdir -p "$target"
     chmod 0700 "$target"
+    set -- --checksum --delete --exclude=/blobs
+    if [ "$VERBOSE" -eq 1 ]; then
+        set -- -v --progress "$@"
+    fi
     if [ "$IS_ROOT" -eq 1 ]; then
-        rsync -a --checksum --delete --exclude=/blobs "$STAGE/" "$target/"
+        rsync -a "$@" "$STAGE/" "$target/"
     else
-        rsync -rlpt --checksum --delete --exclude=/blobs "$STAGE/" "$target/"
+        rsync -rlpt "$@" "$STAGE/" "$target/"
     fi
     STAGE=$target
 }
@@ -416,6 +469,8 @@ exec_hook_cmd() {
             PATH="$hook_base/toolbox:$ORIG_PATH" \
             CINCH_DRYRUN="$dryrun" \
             CINCH_BATCH="$batch" \
+            CINCH_VERBOSE="$VERBOSE" \
+            CINCH_FORCE="$FORCE" \
             ROOT="$ROOT" \
             HOST="$HOST" \
             CHANGED="$matched" \
@@ -609,6 +664,7 @@ apply_blobs() {
     fi
     while IFS= read -r rel; do
         [ -n "$rel" ] || continue
+        printf 'cinch: %s: installing blob %s\n' "$HOST" "$rel" >&2
         src="$blob_stage/$rel"
         dst="$ROOT_PREFIX/$rel"
         parent=$(dirname -- "$dst")
@@ -620,9 +676,17 @@ apply_blobs() {
             mv -f -- "$tmp_dst" "$dst"
             rm -f -- "$src"
         elif [ "$IS_ROOT" -eq 1 ]; then
-            rsync -lpgo --remove-source-files -- "$src" "$dst"
+            if [ "$VERBOSE" -eq 1 ]; then
+                rsync -v --progress -lpgo --remove-source-files -- "$src" "$dst"
+            else
+                rsync -lpgo --remove-source-files -- "$src" "$dst"
+            fi
         else
-            rsync -lp --remove-source-files -- "$src" "$dst"
+            if [ "$VERBOSE" -eq 1 ]; then
+                rsync -v --progress -lp --remove-source-files -- "$src" "$dst"
+            else
+                rsync -lp --remove-source-files -- "$src" "$dst"
+            fi
         fi
     done < "$TMP_DIR/blob_changes"
     rm -rf -- "$blob_stage"
@@ -848,7 +912,11 @@ do_install() {
     done < "$RUN_DIR/changes"
 
     if [ -s "$TMP_DIR/list" ]; then
-        run_rsync_sync "" "$TMP_DIR/list" >/dev/null
+        if [ "$VERBOSE" -eq 1 ]; then
+            run_rsync_sync "" "$TMP_DIR/list"
+        else
+            run_rsync_sync "" "$TMP_DIR/list" >/dev/null
+        fi
     fi
     apply_blobs "$blob_stage"
     apply_cleanup_and_orig
@@ -1072,6 +1140,8 @@ do_run() {
             PATH="$STAGE/toolbox:$ORIG_PATH" \
             CINCH_DRYRUN="$DRYRUN" \
             CINCH_BATCH="$BATCH" \
+            CINCH_VERBOSE="$VERBOSE" \
+            CINCH_FORCE="$FORCE" \
             ROOT="$ROOT" \
             HOST="$HOST" \
             CHANGED="" \

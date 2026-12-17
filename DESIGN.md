@@ -91,10 +91,15 @@ ignore = ["*.swp", "*~"]
 # also supports [host.<name>].gitignore)
 gitignore = true
 
+# optional interactive command for `cinch shell` (string or argv; empty means login shell;
+# also supports [host.<name>].shell)
+shell = ["screen", "-x", "-R", "-S", "control"]
+
 # per-host overrides live under [host.<name>]
 [host.router]
 layers = ["common", "groups/openwrt", "hosts/{host}"]
 default = ["push"]
+shell = []
 
 [host.phone]
 root = "/data/data/com.termux/files/usr"
@@ -221,7 +226,7 @@ terminal, cinch passes `-t` so prompts in tools like `apt-get` get a pty.
 
 ## host runner (`cinch-host`)
 
-`$ROOT/$STATE/stage/cinch-host [-n] [-y] [--root dir] push|rollback [run]|runs|run <tool> [args...]`
+`$ROOT/$STATE/stage/cinch-host [-n] [-y] [-v] [--root dir] push|rollback [run]|runs|run <tool> [args...]`
 
 POSIX sh, rsync, find, diff, chown, id, date, mkdir, rm. no bashisms (R9).
 `cinch-host` reads `HOST`, `ROOT`, and `KEEP_RUNS` from `meta` in its own
@@ -299,6 +304,8 @@ etc/systemd/system/*            systemctl daemon-reload
 - the environment is cleared (R13) and set to:
   - `CINCH_DRYRUN` 0 or 1
   - `CINCH_BATCH` 0 or 1 (always 1 when applying hooks after push/rollback confirmation)
+  - `CINCH_VERBOSE` 0 or 1
+  - `CINCH_FORCE` 0 or 1
   - `ROOT` the install root
   - `HOST` the host name
   - `CHANGED` the matching paths, one per line
@@ -348,9 +355,9 @@ control-machine-initiated workflows:
 
 1. build and send the host's stage to `$ROOT/$STATE/preview/` (leaving both
    `$ROOT` and the last pushed `$ROOT/$STATE/stage/` untouched).
-2. invoke `preview/cinch-host [--root <root>] [-n] [-y] run <tool> [args...]`,
+2. invoke `preview/cinch-host [--root <root>] [-n] [-y] [-v] [-f] run <tool> [args...]`,
    which runs `$STAGE/toolbox/<tool>` in `$STAGE` with the same cleared
-   environment as hooks (`CINCH_DRYRUN`, `CINCH_BATCH`, `ROOT`, `HOST`,
+   environment as hooks (`CINCH_DRYRUN`, `CINCH_BATCH`, `CINCH_VERBOSE`, `CINCH_FORCE`, `ROOT`, `HOST`,
    `STAGE`, `PATH` with `$STAGE/toolbox` first, allowlisted `env`, and empty
    `CHANGED`).
 
@@ -366,6 +373,8 @@ cinch [-C repo] [-n] [-y] [-H hosts] [--root dir] run <tool> [args...]
 cinch [-C repo] [--root dir] stage <host> <dir>
 cinch [-C repo] [-n] [-y] [-H hosts] [--root dir] rollback [run]
 cinch [-C repo] [-H hosts] [--root dir] runs
+cinch [-C repo] [-H hosts] hosts
+cinch [-C repo] [-n] [-H host] shell [host] [-- cmd...]
 ```
 
 invoking `cinch` without a subcommand executes the operations configured in
@@ -373,10 +382,17 @@ invoking `cinch` without a subcommand executes the operations configured in
 `run <tool> [args...]`, `rollback [run]`, and `runs` (each as a command string
 or argv array). multiple operations for the same host stage and sync once (only
 when the list contains a `push` or `run`) and chain all host commands with `&&`
-in a single ssh/sudo session. `-H` / `--hosts` limits execution to a comma-separated (or
+in a single ssh/sudo session (or run each step and exit with the last failure
+when `-k` / `--keep-going` or `CINCH_KEEP_GOING=1` is set, also continuing to
+remaining target hosts before exiting non-zero). `-H` / `--hosts` limits execution to a comma-separated (or
 repeated) subset of hosts; omitting it targets the `hosts = [...]` list in
 `cinch.toml` (error if neither is set). `-n` and `CINCH_DRYRUN=1` are the same
-thing. `-y` and `CINCH_BATCH=1` are the same thing. `--root` overrides
+thing. `-y` and `CINCH_BATCH=1` are the same thing. `-v` / `--verbose` and
+`CINCH_VERBOSE=1` stream `rsync -v --progress` directly (both during stage sync
+and host-side installs, promotions, backups, and rollbacks), log merged layers
+while staging, and pass `CINCH_VERBOSE=1` to hooks and tools. `-f` / `--force`
+and `CINCH_FORCE=1` pass `CINCH_FORCE=1` to hooks and tools to override safety
+or drain gates. `--root` overrides
 `root`/`[host.<name>].root` (default `/`), and sets both the install root and
 the state directory, so one flag gives a scratch host.
 

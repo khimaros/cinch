@@ -2,16 +2,20 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io::{self, BufRead, BufReader, IsTerminal};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+use crate::stage::format_size;
 
 const SSH_ENV: &str = "CINCH_SSH";
 const DEFAULT_SSH: &str = "ssh";
 const PROC_HOSTNAME: &str = "/proc/sys/kernel/hostname";
 const PROC_SELF: &str = "/proc/self";
 const HOST_SCRIPT_NAME: &str = "cinch-host";
+const RSYNC_OUT_FORMAT: &str = "--out-format=%i %l %n";
+const BLOBS_PREFIX: &str = "blobs/";
 pub const STAGE_SUBDIR: &str = "stage";
 pub const PREVIEW_SUBDIR: &str = "preview";
 
@@ -61,6 +65,7 @@ pub fn send_stage(
     root: &str,
     state: &str,
     subdir: &str,
+    verbose: bool,
 ) -> Result<(), String> {
     let (state_dir, stage_dir) = remote_state_paths(root, state, subdir);
     let src = format!("{}/", local_stage.display());
@@ -68,10 +73,18 @@ pub fn send_stage(
     let blob_ref = format!("{state_dir}/blob-ref");
     let blob_link = format!("{blob_ref}/blobs");
     let compare_dest = format!("--compare-dest={blob_ref}");
+    let lock_pid = format!("{lock_dir}/pid");
     let prep = format!(
-        "if [ -e {} ]; then printf 'cinch: %s: host is locked (%s)\\n' {} {} >&2; exit 1; fi; \
+        "if [ -e {} ]; then \
+         _lp=''; [ -f {} ] && IFS= read -r _lp < {} || true; \
+         if [ -n \"$_lp\" ]; then printf 'cinch: %s: host is locked (%s, pid %s)\\n' {} {} \"$_lp\" >&2; \
+         else printf 'cinch: %s: host is locked (%s)\\n' {} {} >&2; fi; exit 1; fi; \
          mkdir -p -m 0700 {} && chmod 0700 {} && mkdir -p -m 0700 {} && \
          mkdir -p -m 0700 {} && ln -sfn {} {}",
+        shell_quote(&lock_dir),
+        shell_quote(&lock_pid),
+        shell_quote(&lock_pid),
+        shell_quote(host),
         shell_quote(&lock_dir),
         shell_quote(host),
         shell_quote(&lock_dir),
@@ -83,39 +96,96 @@ pub fn send_stage(
         shell_quote(&blob_link)
     );
 
+    let mut args = vec!["-rlp", "--checksum", "--delete", &compare_dest];
+    if verbose {
+        args.push("-v");
+        args.push("--progress");
+    } else {
+        args.push(RSYNC_OUT_FORMAT);
+    }
+
     if is_local_host(host)? {
         run_local(&["sh", "-c", &prep])?;
         let dst = format!("{stage_dir}/");
-        run_local(&[
-            "rsync",
-            "-rlp",
-            "--checksum",
-            "--delete",
-            &compare_dest,
-            &src,
-            &dst,
-        ])
+        args.extend([src.as_str(), dst.as_str()]);
+        let mut local_argv = Vec::with_capacity(args.len() + 1);
+        local_argv.push("rsync");
+        local_argv.extend_from_slice(&args);
+        if verbose {
+            run_local(&local_argv)
+        } else if is_root() {
+            run_rsync_with_blob_progress(host, "rsync", &args)
+        } else {
+            run_rsync_with_blob_progress(host, "sudo", &local_argv)
+        }
     } else {
         let ssh_cmd = ssh_command_string();
         let rsync_path = format!("{prep} && rsync");
         let dst = format!("{host}:{stage_dir}/");
-        let status = Command::new("rsync")
-            .args([
-                "-rlp",
-                "--checksum",
-                "--delete",
-                &compare_dest,
-                "-e",
-                &ssh_cmd,
-                "--rsync-path",
-                &rsync_path,
-                &src,
-                &dst,
-            ])
-            .status()
-            .map_err(|e| format!("cannot run rsync: {e}"))?;
-        check_status("rsync", status.code())
+        args.extend([
+            "-e",
+            ssh_cmd.as_str(),
+            "--rsync-path",
+            rsync_path.as_str(),
+            src.as_str(),
+            dst.as_str(),
+        ]);
+        if verbose {
+            run_command_status("rsync", &args)
+        } else {
+            run_rsync_with_blob_progress(host, "rsync", &args)
+        }
     }
+}
+
+fn run_command_status(prog: &str, args: &[&str]) -> Result<(), String> {
+    let status = Command::new(prog)
+        .args(args)
+        .status()
+        .map_err(|e| format!("cannot run {prog}: {e}"))?;
+    check_status(prog, status.code())
+}
+
+fn parse_blob_sync_line(line: &str) -> Option<(&str, u64)> {
+    let mut parts = line.trim_end_matches(['\r', '\n']).splitn(3, ' ');
+    let code = parts.next()?;
+    let size: u64 = parts.next()?.parse().ok()?;
+    let path = parts.next()?;
+    if !(code.starts_with("<f") || code.starts_with(">f")) {
+        return None;
+    }
+    let rel = path.strip_prefix(BLOBS_PREFIX)?;
+    if rel.is_empty() || rel.ends_with('/') {
+        return None;
+    }
+    Some((rel, size))
+}
+
+fn run_rsync_with_blob_progress(host: &str, prog: &str, args: &[&str]) -> Result<(), String> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {prog}: {e}"))?;
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        while reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("cannot read {prog} output: {e}"))?
+            > 0
+        {
+            let line = String::from_utf8_lossy(&buf);
+            if let Some((rel, size)) = parse_blob_sync_line(&line) {
+                eprintln!("cinch: {host}: syncing blob {rel} ({})", format_size(size));
+            }
+            buf.clear();
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("cannot wait for {prog}: {e}"))?;
+    check_status(prog, status.code())
 }
 
 /// build a POSIX sh command invoking the host stage's embedded cinch-host runner.
@@ -159,11 +229,69 @@ pub fn run_shell_on_host(host: &str, shell_cmd: &str, interactive: bool) -> Resu
     }
 }
 
+/// open an interactive shell on the target host (local via sudo -i, remote via ssh -t).
+pub fn run_interactive_shell(host: &str, argv: &[String], dry_run: bool) -> Result<(), String> {
+    let (prog, args) = interactive_shell_command(host, argv)?;
+    if dry_run {
+        let mut line = prog;
+        for arg in &args {
+            line.push(' ');
+            line.push_str(arg);
+        }
+        println!("{line}");
+        return Ok(());
+    }
+    let status = Command::new(&prog)
+        .args(&args)
+        .status()
+        .map_err(|e| format!("cannot run {prog}: {e}"))?;
+    check_status(&prog, status.code())
+}
+
+fn interactive_shell_command(host: &str, argv: &[String]) -> Result<(String, Vec<String>), String> {
+    if is_local_host(host)? {
+        if is_root() {
+            return match argv.split_first() {
+                Some((prog, rest)) => Ok((prog.clone(), rest.to_vec())),
+                None => {
+                    let sh = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+                    Ok((sh, vec!["-l".to_string()]))
+                }
+            };
+        }
+        let mut args = vec!["-i".to_string()];
+        if !argv.is_empty() {
+            args.push("--".to_string());
+            args.extend(argv.iter().cloned());
+        }
+        return Ok(("sudo".to_string(), args));
+    }
+
+    let (ssh_cmd, custom) = ssh_command();
+    let parts: Vec<&str> = ssh_cmd.split_whitespace().collect();
+    if parts.is_empty() {
+        return Err(format!("{SSH_ENV} cannot be empty"));
+    }
+    let mut args: Vec<String> = parts[1..].iter().map(|s| (*s).to_string()).collect();
+    if !custom {
+        args.push("-t".to_string());
+    }
+    args.push(host.to_string());
+    if !argv.is_empty() {
+        let quoted: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
+        if !custom {
+            args.push("--".to_string());
+        }
+        args.push(quoted.join(" "));
+    }
+    Ok((parts[0].to_string(), args))
+}
+
 fn is_local_host(host: &str) -> Result<bool, String> {
     Ok(host == local_hostname()?)
 }
 
-fn local_hostname() -> Result<String, String> {
+pub fn local_hostname() -> Result<String, String> {
     if let Ok(raw) = fs::read_to_string(PROC_HOSTNAME) {
         if let Some(short) = raw.trim().split('.').next() {
             if !short.is_empty() {
@@ -211,7 +339,7 @@ fn run_remote_shell(host: &str, shell_cmd: &str, interactive: bool) -> Result<()
     }
     let mut cmd = Command::new(parts[0]);
     cmd.args(&parts[1..]);
-    if interactive && !custom && io::stdin().is_terminal() {
+    if !custom && io::stdin().is_terminal() && (interactive || io::stdout().is_terminal()) {
         cmd.arg("-t");
     }
     let status = cmd

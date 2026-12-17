@@ -31,6 +31,8 @@ cinch [-C repo] [-n] [-y] [-H hosts] [--root dir] run <tool> [args...]
 cinch [-C repo] [--root dir] stage <host> <dir>
 cinch [-C repo] [-n] [-y] [-H hosts] [--root dir] rollback [run]
 cinch [-C repo] [-H hosts] [--root dir] runs
+cinch [-C repo] [-H hosts] hosts
+cinch [-C repo] [-n] [-H host] shell [host] [-- cmd...]
 ```
 
 when invoked without a subcommand, `cinch` runs the operations configured by
@@ -42,6 +44,9 @@ single ssh/sudo session).
 - `-H`, `--hosts host1,host2`: target a subset of hosts (comma-separated or repeatable; defaults to `hosts = [...]` in `cinch.toml`)
 - `-n` or `CINCH_DRYRUN=1`: preview itemized changes, unified diffs, and hook dry runs
 - `-y` or `CINCH_BATCH=1`: assume yes for prompts and run in non-interactive batch mode (default prompts before mutating)
+- `-k`, `--keep-going` or `CINCH_KEEP_GOING=1`: continue running remaining operations and hosts after a failure, exiting non-zero if any host failed
+- `-v`, `--verbose` or `CINCH_VERBOSE=1`: stream `rsync -v --progress` output directly, log merged layers, and pass `CINCH_VERBOSE=1` to hooks and tools
+- `-f`, `--force` or `CINCH_FORCE=1`: pass `CINCH_FORCE=1` to hooks and tools to override safety or drain gates
 - `--no-blobs` or `CINCH_NO_BLOBS=1`: skip per-layer `blobs` manifests (also skipped automatically by `cinch run`)
 - `--root dir`: override target root and state prefix (default from `cinch.toml` or `/`)
 - `CINCH_SSH`: ssh command override for remote hosts (default `ssh`)
@@ -54,10 +59,10 @@ and `cinch run` use `$ROOT/$STATE/preview/` so they never clobber the cached
 stage). directly on the host, with no network or control machine:
 
 ```sh
-/var/lib/cinch/stage/cinch-host [-n] [-y] push
-/var/lib/cinch/stage/cinch-host [-n] [-y] rollback [run]
+/var/lib/cinch/stage/cinch-host [-n] [-y] [-v] push
+/var/lib/cinch/stage/cinch-host [-n] [-y] [-v] rollback [run]
 /var/lib/cinch/stage/cinch-host runs
-/var/lib/cinch/stage/cinch-host [-n] [-y] run <tool> [args...]
+/var/lib/cinch/stage/cinch-host [-n] [-y] [-v] run <tool> [args...]
 ```
 
 ## cinch.toml
@@ -72,10 +77,12 @@ state = "var/lib/cinch"
 keep_runs = 10
 gitignore = true
 ignore = ["*.swp", "*~"]
+shell = ["screen", "-x", "-R", "-S", "control"]
 
 [host.router]
 layers = ["common", "groups/openwrt", "hosts/{host}"]
 default = ["push"]
+shell = []
 
 [host.phone]
 root = "/data/data/com.termux/files/usr"
@@ -84,8 +91,12 @@ root = "/data/data/com.termux/files/usr"
 `default` (and `[host.<name>].default`) accepts operations (`push`,
 `run <tool> [args...]`, `rollback [run]`, `runs`) as command strings or argv
 arrays (for example `["run", "update", "--msg", "two words"]`), executed in
-order for each target host. `[host.<name>].state`, `[host.<name>].ignore`, and
-`[host.<name>].gitignore` are also supported per host. `ignore` accepts
+order for each target host. `[host.<name>].state`, `[host.<name>].ignore`,
+`[host.<name>].gitignore`, and `[host.<name>].shell` are also supported per
+host. `shell` sets the interactive command run by `cinch shell` (string or argv;
+empty means a plain login shell via `sudo -i` locally or `ssh -t` remotely,
+defaulting to the local host when omitted). `cinch hosts` prints resolved target
+hosts one per line. `ignore` accepts
 gitignore-style glob patterns (`*`, `?`, `[...]`, `**`, trailing `/` for
 directories, leading `!` for negation) anchored to each layer's `overlay/`,
 `toolbox/`, and `depends/` roots; `gitignore = true` also follows `.gitignore`
@@ -127,7 +138,7 @@ on first touch of a path, cinch records its pre-cinch state under
 ### hooks contract
 
 hooks run in the host's stage directory with a cleared environment containing
-`CINCH_DRYRUN`, `CINCH_BATCH`, `ROOT`, `HOST`, `CHANGED`, `STAGE`, `PATH`, and
+`CINCH_DRYRUN`, `CINCH_BATCH`, `CINCH_VERBOSE`, `CINCH_FORCE`, `ROOT`, `HOST`, `CHANGED`, `STAGE`, `PATH`, and
 variables allowlisted by `env` in `cinch.toml`. hooks must leave the host
 unchanged when `CINCH_DRYRUN=1` and must not overwrite state owned by other
 tools (for example, avoid flushing unrelated firewall tables).
