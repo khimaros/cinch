@@ -11,7 +11,10 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
+RELEASE_NOTES = ROOT / ".github/release-notes.md"
 BUMP_SCRIPT = ROOT / "scripts/bump.py"
+MAKEFILE = ROOT / "Makefile"
+MISE_TOML = ROOT / "mise.toml"
 SHA_USES = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 FULL_SHA = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 BAD_TAG_GLOB = re.compile(r"v\[0-9\]\+")
@@ -20,6 +23,17 @@ EXPECTED_TARGETS = (
     "aarch64-unknown-linux-musl",
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
+)
+CANONICAL_MAKE_TARGETS = (
+    "build",
+    "lint",
+    "test",
+    "test-e2e",
+    "precommit",
+    "bump",
+    "release",
+    "clean",
+    "clean-intermediates",
 )
 
 
@@ -77,6 +91,36 @@ class ReleaseWorkflowTest(unittest.TestCase):
             self.assertIn(target, self.text)
         self.assertNotIn("windows-msvc", self.text)
         self.assertIn('name="cinch-${GITHUB_REF_NAME}-${{ matrix.target }}"', self.text)
+        self.assertIn('tar -C dist -czf "dist/${name}.tar.gz" "${name}"', self.text)
+
+    def test_release_notes_and_reap_install(self):
+        self.assertTrue(RELEASE_NOTES.is_file(), ".github/release-notes.md must exist")
+        notes = RELEASE_NOTES.read_text(encoding="utf-8")
+        self.assertTrue(notes.isascii(), "release-notes.md must be ASCII only")
+        self.assertIn("## install", notes)
+        self.assertIn("reap install github.com/khimaros/cinch", notes)
+        self.assertIn("SHA256SUMS", notes)
+        self.assertIn("## quick start", notes)
+
+    def test_publish_prepends_release_notes(self):
+        publish_section = self.text.split("\n  publish:", 1)[1]
+        self.assertIn("actions/checkout@", publish_section)
+        self.assertIn(".github/release-notes.md", publish_section)
+        self.assertIn('--notes "$(cat .github/release-notes.md)" --generate-notes', publish_section)
+
+    def test_makefile_canonical_targets_and_mise_tools(self):
+        mk = MAKEFILE.read_text(encoding="utf-8")
+        for target in CANONICAL_MAKE_TARGETS:
+            self.assertRegex(
+                mk,
+                rf"(?m)^{re.escape(target)}\s*:",
+                f"Makefile missing canonical target '{target}'",
+            )
+        self.assertRegex(mk, r"(?m)^release\s*:.*\bbuild\b")
+        self.assertRegex(mk, r"(?m)^precommit\s*:.*\blint\b")
+        mise_text = MISE_TOML.read_text(encoding="utf-8")
+        for tool in ("rust", "python", "ruff", "shellcheck"):
+            self.assertRegex(mise_text, rf"(?m)^{tool}\s*=")
 
     def test_manifest_version_matches_tag(self):
         check_section = self.text.split("\n  build:", 1)[0]

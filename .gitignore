@@ -1,3 +1,4 @@
 /target
-tests/__pycache__/
+/dist
+__pycache__/
 *.pyc

@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, IsTerminal};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -18,6 +18,13 @@ const RSYNC_OUT_FORMAT: &str = "--out-format=%i %l %n";
 const BLOBS_PREFIX: &str = "blobs/";
 pub const STAGE_SUBDIR: &str = "stage";
 pub const PREVIEW_SUBDIR: &str = "preview";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verbosity {
+    Quiet,
+    Normal,
+    Verbose,
+}
 
 /// single-quote a string for safe interpolation in POSIX sh commands.
 pub fn shell_quote(s: &str) -> String {
@@ -65,7 +72,7 @@ pub fn send_stage(
     root: &str,
     state: &str,
     subdir: &str,
-    verbose: bool,
+    verbosity: Verbosity,
 ) -> Result<(), String> {
     let (state_dir, stage_dir) = remote_state_paths(root, state, subdir);
     let src = format!("{}/", local_stage.display());
@@ -97,11 +104,15 @@ pub fn send_stage(
     );
 
     let mut args = vec!["-rlp", "--checksum", "--delete", &compare_dest];
-    if verbose {
-        args.push("-v");
-        args.push("--progress");
-    } else {
-        args.push(RSYNC_OUT_FORMAT);
+    match verbosity {
+        Verbosity::Verbose => {
+            args.push("-v");
+            args.push("--progress");
+        }
+        Verbosity::Normal => {
+            args.push(RSYNC_OUT_FORMAT);
+        }
+        Verbosity::Quiet => {}
     }
 
     if is_local_host(host)? {
@@ -111,12 +122,22 @@ pub fn send_stage(
         let mut local_argv = Vec::with_capacity(args.len() + 1);
         local_argv.push("rsync");
         local_argv.extend_from_slice(&args);
-        if verbose {
-            run_local(&local_argv)
-        } else if is_root() {
-            run_rsync_with_blob_progress(host, "rsync", &args)
-        } else {
-            run_rsync_with_blob_progress(host, "sudo", &local_argv)
+        match verbosity {
+            Verbosity::Verbose => run_local(&local_argv),
+            Verbosity::Quiet => {
+                if is_root() {
+                    run_command_quiet("rsync", &args)
+                } else {
+                    run_command_quiet("sudo", &local_argv)
+                }
+            }
+            Verbosity::Normal => {
+                if is_root() {
+                    run_rsync_with_blob_progress(host, "rsync", &args)
+                } else {
+                    run_rsync_with_blob_progress(host, "sudo", &local_argv)
+                }
+            }
         }
     } else {
         let ssh_cmd = ssh_command_string();
@@ -130,10 +151,10 @@ pub fn send_stage(
             src.as_str(),
             dst.as_str(),
         ]);
-        if verbose {
-            run_command_status("rsync", &args)
-        } else {
-            run_rsync_with_blob_progress(host, "rsync", &args)
+        match verbosity {
+            Verbosity::Verbose => run_command_status("rsync", &args),
+            Verbosity::Quiet => run_command_quiet("rsync", &args),
+            Verbosity::Normal => run_rsync_with_blob_progress(host, "rsync", &args),
         }
     }
 }
@@ -144,6 +165,23 @@ fn run_command_status(prog: &str, args: &[&str]) -> Result<(), String> {
         .status()
         .map_err(|e| format!("cannot run {prog}: {e}"))?;
     check_status(prog, status.code())
+}
+
+fn run_command_quiet(prog: &str, args: &[&str]) -> Result<(), String> {
+    // inherit stdin so sudo/ssh prompts on /dev/tty still work while capturing stdout/stderr.
+    let output = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("cannot run {prog}: {e}"))?;
+    if !output.status.success() {
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(&output.stdout);
+        let _ = stderr.write_all(&output.stderr);
+    }
+    check_status(prog, output.status.code())
 }
 
 fn parse_blob_sync_line(line: &str) -> Option<(&str, u64)> {
@@ -221,11 +259,16 @@ pub fn runs_shell_cmd(host: &str, root: &str, state: &str, show_host: bool) -> S
 }
 
 /// execute a POSIX sh command on the target host (locally via sudo or remotely via ssh).
-pub fn run_shell_on_host(host: &str, shell_cmd: &str, interactive: bool) -> Result<(), String> {
+pub fn run_shell_on_host(
+    host: &str,
+    shell_cmd: &str,
+    interactive: bool,
+    quiet: bool,
+) -> Result<(), String> {
     if is_local_host(host)? {
         run_local(&["sh", "-c", shell_cmd])
     } else {
-        run_remote_shell(host, shell_cmd, interactive)
+        run_remote_shell(host, shell_cmd, interactive, quiet)
     }
 }
 
@@ -331,7 +374,12 @@ fn run_local(argv: &[&str]) -> Result<(), String> {
     check_status(prog, status.code())
 }
 
-fn run_remote_shell(host: &str, shell_cmd: &str, interactive: bool) -> Result<(), String> {
+fn run_remote_shell(
+    host: &str,
+    shell_cmd: &str,
+    interactive: bool,
+    quiet: bool,
+) -> Result<(), String> {
     let (ssh_cmd, custom) = ssh_command();
     let parts: Vec<&str> = ssh_cmd.split_whitespace().collect();
     if parts.is_empty() {
@@ -339,7 +387,8 @@ fn run_remote_shell(host: &str, shell_cmd: &str, interactive: bool) -> Result<()
     }
     let mut cmd = Command::new(parts[0]);
     cmd.args(&parts[1..]);
-    if !custom && io::stdin().is_terminal() && (interactive || io::stdout().is_terminal()) {
+    if !quiet && !custom && io::stdin().is_terminal() && (interactive || io::stdout().is_terminal())
+    {
         cmd.arg("-t");
     }
     let status = cmd

@@ -13,7 +13,7 @@ use crate::perms::{
     apply_exec_follows_read, parse_perms_file, resolve_perm, PermRule, DEFAULT_DIR_MODE,
     DEFAULT_FILE_MODE, DEFAULT_GROUP, DEFAULT_OWNER,
 };
-use crate::transport::shell_quote;
+use crate::transport::{shell_quote, Verbosity};
 
 const STAGE_DIR_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -80,7 +80,7 @@ pub fn build_stage(
     root: &str,
     stage_dir: &Path,
     include_blobs: bool,
-    verbose: bool,
+    verbosity: Verbosity,
 ) -> Result<(), String> {
     prepare_private_dir(stage_dir)?;
     let files_dir = stage_dir.join("files");
@@ -107,7 +107,7 @@ pub fn build_stage(
         if !layer.is_dir() {
             continue;
         }
-        if verbose {
+        if verbosity == Verbosity::Verbose {
             eprintln!("cinch: {host}: staging layer {layer_rel}");
         }
         let added = merge_optional_tree(
@@ -152,7 +152,15 @@ pub fn build_stage(
     normalize_tree(&toolbox_dir, &tool_entries)?;
     normalize_tree(&depends_dir, &depends_entries)?;
     let (owners, dirs) = apply_perms(&files_dir, &file_entries, &rules)?;
-    let blob_owners = stage_blobs(host, stage_dir, &blobs, &file_entries, &diverted, &rules)?;
+    let blob_owners = stage_blobs(
+        host,
+        stage_dir,
+        &blobs,
+        &file_entries,
+        &diverted,
+        &rules,
+        verbosity == Verbosity::Quiet,
+    )?;
     let manifest: Vec<String> = file_entries
         .iter()
         .filter(|(_, kind)| !matches!(kind, EntryKind::Dir))
@@ -652,6 +660,7 @@ fn stage_blobs(
     file_entries: &BTreeMap<String, EntryKind>,
     diverted: &BTreeSet<String>,
     rules: &[PermRule],
+    quiet: bool,
 ) -> Result<Vec<String>, String> {
     if blobs.is_empty() {
         return Ok(Vec::new());
@@ -667,10 +676,12 @@ fn stage_blobs(
             ));
         }
         let meta = fs::metadata(src).map_err(|e| format!("cannot stat {}: {e}", src.display()))?;
-        eprintln!(
-            "cinch: {host}: staging blob {rel} ({})",
-            format_size(meta.len())
-        );
+        if !quiet {
+            eprintln!(
+                "cinch: {host}: staging blob {rel} ({})",
+                format_size(meta.len())
+            );
+        }
         let dst = blobs_dir.join(rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)

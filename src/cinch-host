@@ -39,6 +39,12 @@ else
     VERBOSE=0
 fi
 
+if [ "${CINCH_QUIET:-0}" = "1" ]; then
+    QUIET=1
+else
+    QUIET=0
+fi
+
 if [ "${CINCH_FORCE:-0}" = "1" ]; then
     FORCE=1
 else
@@ -46,7 +52,7 @@ else
 fi
 
 usage() {
-    printf 'cinch: usage: cinch-host [-n] [-y] [-v] [-f] [--root dir] push|rollback [run]|runs|run <tool> [args...]\n' >&2
+    printf 'cinch: usage: cinch-host [-n] [-y] [-v|-q] [-f] [--root dir] push|rollback [run]|runs|run <tool> [args...]\n' >&2
     exit 2
 }
 
@@ -62,6 +68,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         -v|--verbose)
             VERBOSE=1
+            shift
+            ;;
+        -q|--quiet)
+            QUIET=1
             shift
             ;;
         -f|--force)
@@ -109,6 +119,10 @@ if [ "$MODE" = "push" ] || [ "$MODE" = "rollback" ]; then
                 VERBOSE=1
                 shift
                 ;;
+            -q|--quiet)
+                QUIET=1
+                shift
+                ;;
             -f|--force)
                 FORCE=1
                 shift
@@ -118,6 +132,20 @@ if [ "$MODE" = "push" ] || [ "$MODE" = "rollback" ]; then
                 ;;
         esac
     done
+fi
+
+if [ "$QUIET" -eq 1 ] && [ "$VERBOSE" -eq 1 ]; then
+    printf 'cinch: cannot combine --quiet / CINCH_QUIET with --verbose / CINCH_VERBOSE\n' >&2
+    exit 2
+fi
+
+if [ "$QUIET" -eq 1 ] && [ "$DRYRUN" -eq 0 ] && [ "$BATCH" -eq 0 ]; then
+    case "$MODE" in
+        push|rollback|run)
+            printf 'cinch: --quiet requires --yes / CINCH_BATCH=1 (or --dry-run)\n' >&2
+            exit 2
+            ;;
+    esac
 fi
 
 if [ -z "$ROOT" ] || [ -z "$HOST" ]; then
@@ -147,9 +175,14 @@ else
 fi
 
 TMP_DIR=""
+QUIET_LOG=""
 LOCK_DIR="$STATE_DIR/lock"
 LOCK_HELD=0
 cleanup() {
+    rc=$?
+    if [ "$rc" -ne 0 ] && [ -n "$QUIET_LOG" ] && [ -s "$QUIET_LOG" ]; then
+        cat -- "$QUIET_LOG" >&7
+    fi
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
     fi
@@ -159,6 +192,7 @@ cleanup() {
 }
 on_signal() {
     rc=$1
+    QUIET_LOG=""
     cleanup
     trap - EXIT
     exit "$rc"
@@ -188,6 +222,15 @@ acquire_lock() {
 init_tmp() {
     TMP_DIR="$STATE_DIR/.tmp.$$"
     mkdir -p "$TMP_DIR"
+}
+
+start_quiet_capture() {
+    [ "$QUIET" -eq 1 ] || return 0
+    init_tmp
+    QUIET_LOG="$TMP_DIR/quiet.log"
+    : > "$QUIET_LOG"
+    exec 6>&1 7>&2
+    exec >"$QUIET_LOG" 2>&1
 }
 
 apply_owners_to_tree() {
@@ -470,13 +513,14 @@ exec_hook_cmd() {
             CINCH_DRYRUN="$dryrun" \
             CINCH_BATCH="$batch" \
             CINCH_VERBOSE="$VERBOSE" \
+            CINCH_QUIET="$QUIET" \
             CINCH_FORCE="$FORCE" \
             ROOT="$ROOT" \
             HOST="$HOST" \
             CHANGED="$matched" \
             STAGE="$STAGE" \
             sh -c '. "$1"; _c=$2; shift 2; eval "$_c"' _ "$hook_base/env" "$cmd" </dev/null
-    )
+    ) 6>&- 7>&-
 }
 
 run_hooks() {
@@ -820,6 +864,7 @@ prune_created_dirs() {
 do_preview() {
     acquire_lock
     init_tmp
+    start_quiet_capture
     plan_push
     [ -s "$TMP_DIR/changes" ] || return 0
     print_preview_diffs "$TMP_DIR/rsync_changes" "$STAGE/files"
@@ -878,6 +923,7 @@ backup_run_paths() {
 do_install() {
     acquire_lock
     init_tmp
+    start_quiet_capture
     plan_push
     blob_stage="$STAGE/blobs"
     if [ ! -s "$TMP_DIR/changes" ]; then
@@ -1051,6 +1097,7 @@ do_rollback() {
     dryrun=${1:-0}
     acquire_lock
     init_tmp
+    start_quiet_capture
     select_run_id
     run_dir="$RUNS_DIR/$SELECTED_RUN"
     if [ -f "$run_dir/hooks" ] && [ -d "$run_dir/toolbox" ] && [ -f "$run_dir/env" ]; then
@@ -1133,6 +1180,8 @@ do_run() {
         return 1
     fi
 
+    start_quiet_capture
+
     (
         cd "$STAGE"
         # shellcheck disable=SC2016
@@ -1141,13 +1190,14 @@ do_run() {
             CINCH_DRYRUN="$DRYRUN" \
             CINCH_BATCH="$BATCH" \
             CINCH_VERBOSE="$VERBOSE" \
+            CINCH_QUIET="$QUIET" \
             CINCH_FORCE="$FORCE" \
             ROOT="$ROOT" \
             HOST="$HOST" \
             CHANGED="" \
             STAGE="$STAGE" \
             sh -c '. "$1"; _t=$2; shift 2; exec "$_t" "$@"' _ "$STAGE/env" "$tool_path" "$@"
-    )
+    ) 6>&- 7>&-
 }
 
 case "$MODE" in

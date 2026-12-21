@@ -1,147 +1,109 @@
 # cinch
 
-picks up the slack in configuration management
+push layered plain-file configs from a control machine to Linux, macOS, OpenWrt, and Termux hosts over SSH or sudo.
 
-cinch installs per-host trees of plain files from a control machine over ssh
-(or locally through sudo). it merges ordered config layers, normalizes modes,
-applies declarative permission rules, backs up changed files for rollback, and
-runs change-triggered hooks.
+```text
+common/ + hosts/<host>/   --stage & rsync-->   host (POSIX sh + rsync)
+  overlay/ perms hooks                           preview diffs -> backup -> apply
+  toolbox/ diverted blobs                        change-triggered hooks + rollback
+```
 
-cinch is a spiritual successor of https://www.sundell.net/~alan/projects/slack/
+status: active | tags: cli, linux
 
-## requirements
+cinch picks up the slack in configuration management as a spiritual successor to [slack](https://www.sundell.net/~alan/projects/slack/). keep plain files in git, merge ordered layers on the control machine, and install atomically with diffs, hooks, and rollback while target hosts only need POSIX `sh` and `rsync`.
 
-- control machine: rust 2021 (std, clap, serde, toml), rsync, ssh
-- target host: POSIX sh (dash, busybox sh, etc.) and rsync
+## features
 
-## build and test
+- **ordered layers and declarative permissions**: merge `common/` -> group layers -> `hosts/<host>/` (later wins), normalize checkout modes, and set owners/modes via `perms` rules so local uids and umasks never leak.
+- **exact preview and confirmation**: `-n` (`CINCH_DRYRUN=1`) shows itemized rsync changes, unified diffs, and hook dry runs without modifying `$ROOT`; mutating commands prompt `[Y/n]` unless `-y` (`CINCH_BATCH=1`) is passed.
+- **backups, rollback, and baseline cleanup**: every run snapshots changed files and hooks under `$ROOT/$STATE/runs/<id>/` for single-run undo (`cinch rollback`), while `orig/` restores pre-cinch originals when files leave `overlay/` or `diverted`.
+- **change-triggered hooks and toolbox workflows**: run `hooks` in a cleared environment only when watched paths change, execute ad-hoc scripts via `cinch run <tool>`, and sync out-of-repo binaries via `blobs`.
+- **chained tasks and offline recovery**: bare `cinch` runs per-host `tasks` over a single SSH/sudo session; every confirmed push caches `$ROOT/$STATE/stage/cinch-host` for offline push, rollback, or tool runs on the host.
+
+## quick start
+
+install a prebuilt release binary with [reap](https://github.com/khimaros/reap) (or download a tarball and verify `SHA256SUMS` from [GitHub Releases](https://github.com/khimaros/cinch/releases)):
 
 ```sh
-make            # build target/debug/cinch
-make test-e2e   # run python e2e suite in a user namespace with real chown
-make precommit  # run clippy, shellcheck, python syntax check, and ASCII check
+reap install github.com/khimaros/cinch
+cinch --version
+```
+
+in a config repo with `cinch.toml` and `common/overlay/`:
+
+```sh
+cinch -n push    # preview file diffs and hook dry runs
+cinch -y push    # apply changes non-interactively
 ```
 
 ## usage
 
-```sh
-cinch [-C repo] [-n] [-y] [-H hosts] [--root dir]
-cinch [-C repo] [-n] [-y] [-H hosts] [--root dir] push
-cinch [-C repo] [-n] [-y] [-H hosts] [--root dir] run <tool> [args...]
-cinch [-C repo] [--root dir] stage <host> <dir>
-cinch [-C repo] [-n] [-y] [-H hosts] [--root dir] rollback [run]
-cinch [-C repo] [-H hosts] [--root dir] runs
-cinch [-C repo] [-H hosts] hosts
-cinch [-C repo] [-n] [-H host] shell [host] [-- cmd...]
-```
-
-when invoked without a subcommand, `cinch` runs the operations configured by
-`tasks` (or `[host.<name>].tasks`) in `cinch.toml`, per target host
-(staging and syncing at most once per host and chaining all host commands in a
-single ssh/sudo session).
-
-- `-C repo`: config repository containing `cinch.toml` (default `.`)
-- `-H`, `--hosts host1,host2`: target a subset of hosts (comma-separated or repeatable; defaults to `hosts = [...]` in `cinch.toml`)
-- `-n` or `CINCH_DRYRUN=1`: preview itemized changes, unified diffs, and hook dry runs
-- `-y` or `CINCH_BATCH=1`: assume yes for prompts and run in non-interactive batch mode (default prompts before mutating)
-- `-k`, `--keep-going` or `CINCH_KEEP_GOING=1`: continue running remaining operations and hosts after a failure, exiting non-zero if any host failed
-- `-v`, `--verbose` or `CINCH_VERBOSE=1`: stream `rsync -v --progress` output directly, log merged layers, and pass `CINCH_VERBOSE=1` to hooks and tools
-- `-f`, `--force` or `CINCH_FORCE=1`: pass `CINCH_FORCE=1` to hooks and tools to override safety or drain gates
-- `--no-blobs` or `CINCH_NO_BLOBS=1`: skip per-layer `blobs` manifests (also skipped automatically by `cinch run`)
-- `--root dir`: override target root and state prefix (default from `cinch.toml` or `/`)
-- `CINCH_SSH`: ssh command override for remote hosts (default `ssh`)
-
-## offline host usage (`cinch-host`)
-
-every confirmed push caches that host's merged stage and embedded POSIX `sh`
-runner at `$ROOT/$STATE/stage/cinch-host` (dry-run pushes, unconfirmed pushes,
-and `cinch run` use `$ROOT/$STATE/preview/` so they never clobber the cached
-stage). directly on the host, with no network or control machine:
+common day-to-day commands:
 
 ```sh
-/var/lib/cinch/stage/cinch-host [-n] [-y] [-v] push
-/var/lib/cinch/stage/cinch-host [-n] [-y] [-v] rollback [run]
-/var/lib/cinch/stage/cinch-host runs
-/var/lib/cinch/stage/cinch-host [-n] [-y] [-v] run <tool> [args...]
+cinch                         # run per-host `tasks` from cinch.toml
+cinch -n push                 # preview changes and hook dry runs
+cinch -H web,db push          # push only selected hosts (prompts [Y/n])
+cinch run health              # run merged toolbox/health in preview stage
+cinch rollback                # undo the latest push on target hosts
+cinch runs                    # list recorded runs per host
+cinch stage web /tmp/stage    # inspect a host's merged stage locally
+cinch hosts                   # print resolved target hosts
+cinch shell web               # open configured shell on a host
 ```
 
-## cinch.toml
+useful flags: `-C <repo>` (config repo, default `.`), `-H/--hosts`, `-n` (`CINCH_DRYRUN=1`), `-y` (`CINCH_BATCH=1`), `-k/--keep-going`, `-v/--verbose`, `-q/--quiet` (`CINCH_QUIET=1`, mutually exclusive with `-v`; suppresses child output on success and dumps it on failure), `-f/--force`, `--no-blobs`, and `--root <dir>`.
+
+minimal `cinch.toml` and repo layout:
 
 ```toml
 hosts = ["web", "db"]
 tasks = ["push", "run update"]
 layers = ["common", "hosts/{host}"]
 env = ["LANG"]
-root = "/"
-state = "var/lib/cinch"
-keep_runs = 10
-gitignore = true
-ignore = ["*.swp", "*~"]
-shell = ["screen", "-x", "-R", "-S", "control"]
 
 [host.router]
 layers = ["common", "groups/openwrt", "hosts/{host}"]
 tasks = ["push"]
-shell = []
 
 [host.phone]
 root = "/data/data/com.termux/files/usr"
 ```
 
-`tasks` (and `[host.<name>].tasks`) accepts operations (`push`,
-`run <tool> [args...]`, `rollback [run]`, `runs`) as command strings or argv
-arrays (for example `["run", "update", "--msg", "two words"]`), executed in
-order for each target host. `[host.<name>].state`, `[host.<name>].ignore`,
-`[host.<name>].gitignore`, and `[host.<name>].shell` are also supported per
-host. `shell` sets the interactive command run by `cinch shell` (string or argv;
-empty means a plain login shell via `sudo -i` locally or `ssh -t` remotely,
-defaulting to the local host when omitted). `cinch hosts` prints resolved target
-hosts one per line. `ignore` accepts
-gitignore-style glob patterns (`*`, `?`, `[...]`, `**`, trailing `/` for
-directories, leading `!` for negation) anchored to each layer's `overlay/`,
-`toolbox/`, and `depends/` roots; `gitignore = true` also follows `.gitignore`
-files from the repo root down into each layer tree.
-set `keep_runs = 0` to disable run pruning.
-
-## repo layout
-
 ```text
 cinch.toml
-common/
-  overlay/    tree installed at $ROOT
-  toolbox/    optional, prepended to PATH for hooks and runnable via `cinch run`
-  depends/    optional, merged into $STAGE/depends for tools like `provision`
-  perms       optional, `path owner group mode` rules (`-` keeps default)
-  hooks       optional, `pattern command...` lines (sh `case` patterns)
-  diverted    optional, relative host paths to remove (restored if later un-diverted)
-  blobs       optional, `<source> <dest>` local binaries/tarballs synced outside git
-hosts/<host>/
-  overlay/ toolbox/ depends/ perms hooks diverted blobs
+common/          overlay/ toolbox/ depends/ perms hooks diverted blobs
+hosts/<host>/    overlay/ toolbox/ depends/ perms hooks diverted blobs
 ```
 
-### managed file cleanup and `diverted`
+## architecture
 
-on first touch of a path, cinch records its pre-cinch state under
-`$ROOT/$STATE/orig/` (saving any pre-existing file or symlink into
-`orig/files/`, or marking cinch-created paths in `orig/created`).
+```text
+control machine (Rust)                 target host (POSIX sh + rsync)
+  cinch.toml + layers                    $ROOT/var/lib/cinch/ (0700)
+  -> stage/ (normalized modes) --rsync->   preview/ -> promote -> stage/
+  -> embed cinch-host                      orig/    (pre-cinch baselines)
+                                           runs/<id>/{backup,changes,hooks}
+```
 
-- when a managed file is renamed or removed from `overlay/`, the next push
-  restores its pre-cinch original from `orig/files/` if one existed, or removes
-  the cinch-created file and prunes empty directories cinch created.
-- a per-layer `diverted` file lists relative paths (one per line, `#` comments
-  ignored) to remove from `$ROOT` even if cinch never managed them; later layers
-  override earlier layers between `overlay/` and `diverted`. removing a path
-  from `diverted` restores the saved original from `orig/files/`.
-- all removals, diversions, and restores preview with diffs (skipping private
-  files), trigger matching hooks, and undo cleanly via `cinch rollback`.
+the Rust control binary never needs root: it merges layers into a private local cache directory, applies mode normalization and `perms`, embeds the POSIX `sh` runner (`cinch-host`), rsyncs to `$ROOT/$STATE/preview/`, removes the local cache stage, and invokes `cinch-host` over SSH (or local `sudo` when the host matches the local hostname). each host receives only its own merged tree.
 
-### hooks contract
+caveats: target hosts require POSIX `sh` and `rsync`; cinch intentionally omits a built-in template engine or secret store; host-local scheduled jobs (such as systemd timers) belong in `overlay/usr/local/sbin/` rather than `toolbox/`. see [DESIGN.md](DESIGN.md) for the full CLI, `cinch.toml`, `cinch-host` offline usage, `diverted`, `blobs`, and hook environment specification.
 
-hooks run in the host's stage directory with a cleared environment containing
-`CINCH_DRYRUN`, `CINCH_BATCH`, `CINCH_VERBOSE`, `CINCH_FORCE`, `ROOT`, `HOST`, `CHANGED`, `STAGE`, `PATH`, and
-variables allowlisted by `env` in `cinch.toml`. hooks must leave the host
-unchanged when `CINCH_DRYRUN=1` and must not overwrite state owned by other
-tools (for example, avoid flushing unrelated firewall tables).
+## development
 
-see [DESIGN.md](DESIGN.md) and [REQUIREMENTS.md](REQUIREMENTS.md) for the full
-specification.
+toolchains are pinned in [mise.toml](mise.toml):
+
+```sh
+mise install
+make                      # build target/release/cinch
+make lint                 # cargo fmt, clippy, shellcheck, ruff, ASCII check
+make test                 # cargo tests and release workflow tests
+make test-e2e             # Python e2e suite in a user namespace with real chown
+make precommit            # full pre-commit gate (lint, build, test)
+make release              # package dist/cinch-vX.Y.Z-<target>.tar.gz + SHA256SUMS
+make bump                 # file-only version bump (LEVEL=minor|patch|major, VERSION=)
+make clean-intermediates  # remove debug/intermediate artifacts, keeping release binary
+```
+
+see [REQUIREMENTS.md](REQUIREMENTS.md) and [DESIGN.md](DESIGN.md) for requirements and detailed architecture.

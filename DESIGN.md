@@ -226,7 +226,7 @@ terminal, cinch passes `-t` so prompts in tools like `apt-get` get a pty.
 
 ## host runner (`cinch-host`)
 
-`$ROOT/$STATE/stage/cinch-host [-n] [-y] [-v] [--root dir] push|rollback [run]|runs|run <tool> [args...]`
+`$ROOT/$STATE/stage/cinch-host [-n] [-y] [-v|-q] [-f] [--root dir] push|rollback [run]|runs|run <tool> [args...]`
 
 POSIX sh, rsync, find, diff, chown, id, date, mkdir, rm. no bashisms (R9).
 `cinch-host` reads `HOST`, `ROOT`, and `KEEP_RUNS` from `meta` in its own
@@ -305,6 +305,7 @@ etc/systemd/system/*            systemctl daemon-reload
   - `CINCH_DRYRUN` 0 or 1
   - `CINCH_BATCH` 0 or 1 (always 1 when applying hooks after push/rollback confirmation)
   - `CINCH_VERBOSE` 0 or 1
+  - `CINCH_QUIET` 0 or 1
   - `CINCH_FORCE` 0 or 1
   - `ROOT` the install root
   - `HOST` the host name
@@ -355,9 +356,9 @@ control-machine-initiated workflows:
 
 1. build and send the host's stage to `$ROOT/$STATE/preview/` (leaving both
    `$ROOT` and the last pushed `$ROOT/$STATE/stage/` untouched).
-2. invoke `preview/cinch-host [--root <root>] [-n] [-y] [-v] [-f] run <tool> [args...]`,
+2. invoke `preview/cinch-host [--root <root>] [-n] [-y] [-v|-q] [-f] run <tool> [args...]`,
    which runs `$STAGE/toolbox/<tool>` in `$STAGE` with the same cleared
-   environment as hooks (`CINCH_DRYRUN`, `CINCH_BATCH`, `CINCH_VERBOSE`, `CINCH_FORCE`, `ROOT`, `HOST`,
+   environment as hooks (`CINCH_DRYRUN`, `CINCH_BATCH`, `CINCH_VERBOSE`, `CINCH_QUIET`, `CINCH_FORCE`, `ROOT`, `HOST`,
    `STAGE`, `PATH` with `$STAGE/toolbox` first, allowlisted `env`, and empty
    `CHANGED`).
 
@@ -390,7 +391,12 @@ repeated) subset of hosts; omitting it targets the `hosts = [...]` list in
 thing. `-y` and `CINCH_BATCH=1` are the same thing. `-v` / `--verbose` and
 `CINCH_VERBOSE=1` stream `rsync -v --progress` directly (both during stage sync
 and host-side installs, promotions, backups, and rollbacks), log merged layers
-while staging, and pass `CINCH_VERBOSE=1` to hooks and tools. `-f` / `--force`
+while staging, and pass `CINCH_VERBOSE=1` to hooks and tools. `-q` / `--quiet` and `CINCH_QUIET=1`
+(mutually exclusive with `-v` / `--verbose`, requiring `-y` or `-n` for
+mutating/tool operations and disallowed on `shell`) show only cinch's own step
+lines, buffer child stdout/stderr privately under `$STATE`, discard it on
+success, dump the failed step's captured output on non-zero exit, and pass
+`CINCH_QUIET=1` to hooks and tools. `-f` / `--force`
 and `CINCH_FORCE=1` pass `CINCH_FORCE=1` to hooks and tools to override safety
 or drain gates. `--root` overrides
 `root`/`[host.<name>].root` (default `/`), and sets both the install root and

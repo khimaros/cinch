@@ -136,6 +136,7 @@ class CinchE2ETest(unittest.TestCase):
         env.pop("CINCH_DRYRUN", None)
         env.pop("CINCH_BATCH", None)
         env.pop("CINCH_VERBOSE", None)
+        env.pop("CINCH_QUIET", None)
         env.pop("DRYRUN", None)
         if extra_env:
             env.update(extra_env)
@@ -2671,6 +2672,245 @@ class CinchE2ETest(unittest.TestCase):
             any(line.startswith("-t ") for line in piped_calls),
             f"unexpected ssh -t on piped stdout: {piped_calls}",
         )
+
+    def test_quiet_mode_suppression_failure_dump_and_safety(self):
+        """-q/--quiet suppresses child output on success, dumps failed step output, exports CINCH_QUIET, and guards interactivity."""
+        log = self.tmp / "quiet-events.log"
+        blob_src = self.tmp / "payload.bin"
+        write_text(blob_src, "blob-bytes\n", 0o755)
+
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha"]\n'
+                'tasks = ["push", "run update", "run health"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+            ),
+        )
+        write_text(self.repo / "common/overlay/etc/app.conf", "v1\n")
+        write_text(self.repo / "common/blobs", f"{blob_src} usr/local/bin/payload\n")
+        write_text(
+            self.repo / "common/toolbox/noisy-hook",
+            (
+                "#!/bin/sh\n"
+                "set -eu\n"
+                f"printf 'HOOK QUIET=%s DRY=%s\\n' \"$CINCH_QUIET\" \"$CINCH_DRYRUN\" >> '{log}'\n"
+                "printf 'HOOK_STDOUT_NOISE\\n'\n"
+                "printf 'HOOK_STDERR_NOISE\\n' >&2\n"
+            ),
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/app.conf noisy-hook\n")
+        write_text(
+            self.repo / "common/toolbox/update",
+            (
+                "#!/bin/sh\n"
+                "set -eu\n"
+                f"printf 'UPDATE QUIET=%s ARGS=%s\\n' \"$CINCH_QUIET\" \"$*\" >> '{log}'\n"
+                "printf 'UPDATE_STDOUT_NOISE\\n'\n"
+                "printf 'UPDATE_STDERR_NOISE\\n' >&2\n"
+            ),
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "common/toolbox/health",
+            (
+                "#!/bin/sh\n"
+                "set -eu\n"
+                f"printf 'HEALTH QUIET=%s\\n' \"$CINCH_QUIET\" >> '{log}'\n"
+                "printf 'HEALTH_STDOUT_NOISE\\n'\n"
+                "printf 'HEALTH_STDERR_NOISE\\n' >&2\n"
+            ),
+            mode=0o755,
+        )
+        write_text(
+            self.repo / "common/toolbox/fail-step",
+            (
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "printf 'FAIL_STEP_STDOUT\\n'\n"
+                "printf 'FAIL_STEP_STDERR\\n' >&2\n"
+                "exit 7\n"
+            ),
+            mode=0o755,
+        )
+
+        # 1. mutual exclusion with -v/--verbose (CLI flags and env vars)
+        for bad_args, extra in (
+            (["-q", "-v", "-y", "push"], None),
+            (["--quiet", "--verbose", "-y", "push"], None),
+            (["-q", "-y", "push"], {"CINCH_VERBOSE": "1"}),
+            (["-v", "-y", "push"], {"CINCH_QUIET": "1"}),
+            (["-y", "push"], {"CINCH_QUIET": "1", "CINCH_VERBOSE": "1"}),
+        ):
+            res = self.run_cinch(bad_args, extra_env=extra, check=False)
+            self.assertNotEqual(res.returncode, 0, f"expected conflict for {bad_args} {extra}")
+
+        # 2. interactive safety: -q without -y or -n fails fast on mutating/interactive ops
+        for bad_cmd in (["-q", "push"], ["-q", "run", "health"], ["-q", "rollback"], ["-q", "shell"], ["-q"]):
+            res = self.run_cinch(bad_cmd, check=False)
+            self.assertNotEqual(res.returncode, 0, f"expected interactive guard for {bad_cmd}")
+        self.assertFalse((self.root / "etc/app.conf").exists())
+        self.assertFalse(log.exists())
+
+        # 3. quiet dry-run (-q -n) succeeds without mutating root and suppresses diff/hook noise
+        dry = self.run_cinch(["-q", "-n"])
+        self.assertEqual(dry.stdout, "")
+        self.assertNotIn("HOOK_STDOUT_NOISE", dry.stderr)
+        self.assertNotIn("UPDATE_STDOUT_NOISE", dry.stderr)
+        self.assertIn("cinch: alpha: staging", dry.stderr)
+        self.assertIn("cinch: alpha: previewing", dry.stderr)
+        self.assertIn("cinch: alpha: previewing update", dry.stderr)
+        self.assertFalse((self.root / "etc/app.conf").exists())
+        self.assertIn("HOOK QUIET=1 DRY=1", log.read_text())
+
+        # 4. quiet batch run (-q -y) suppresses child stdout/stderr and per-blob lines, keeps step lines
+        log.unlink()
+        ok = self.run_cinch(["-q", "-y"])
+        self.assertEqual(ok.stdout, "")
+        for noise in (
+            "HOOK_STDOUT_NOISE",
+            "HOOK_STDERR_NOISE",
+            "UPDATE_STDOUT_NOISE",
+            "UPDATE_STDERR_NOISE",
+            "HEALTH_STDOUT_NOISE",
+            "HEALTH_STDERR_NOISE",
+            "staging blob ",
+            "syncing blob ",
+            "etc/app.conf",
+        ):
+            self.assertNotIn(noise, ok.stderr, f"unexpected noise in quiet stderr: {noise}")
+        for step in (
+            "cinch: alpha: staging",
+            "cinch: alpha: staging blobs",
+            "cinch: alpha: syncing",
+            "cinch: alpha: syncing blobs",
+            "cinch: alpha: pushing",
+            "cinch: alpha: running update",
+            "cinch: alpha: running health",
+        ):
+            self.assertIn(step, ok.stderr)
+        self.assertEqual((self.root / "etc/app.conf").read_text(), "v1\n")
+        self.assertEqual((self.root / "usr/local/bin/payload").read_text(), "blob-bytes\n")
+        self.assertEqual(
+            log.read_text().splitlines(),
+            [
+                "HOOK QUIET=1 DRY=0",
+                "UPDATE QUIET=1 ARGS=",
+                "HEALTH QUIET=1",
+            ],
+        )
+
+        # default non-quiet run passes CINCH_QUIET=0, and -v after tool name belongs to tool (no conflict with -q)
+        log.unlink()
+        normal = self.run_cinch(["-y", "run", "update", "--flag"])
+        self.assertIn("UPDATE_STDOUT_NOISE", normal.stdout)
+        self.assertIn("UPDATE_STDERR_NOISE", normal.stderr)
+        self.assertEqual(log.read_text().strip(), "UPDATE QUIET=0 ARGS=--flag")
+
+        log.unlink()
+        q_tool_v = self.run_cinch(["-q", "-y", "run", "update", "-v"])
+        self.assertEqual(q_tool_v.stdout, "")
+        self.assertEqual(log.read_text().strip(), "UPDATE QUIET=1 ARGS=-v")
+
+        # CINCH_QUIET=1 env var matches -q; read-only runs/hosts still print without requiring -y
+        env_q = self.run_cinch(["-y", "run", "health"], extra_env={"CINCH_QUIET": "1"})
+        self.assertEqual(env_q.stdout, "")
+        self.assertNotIn("HEALTH_STDOUT_NOISE", env_q.stderr)
+        self.assertEqual(self.run_cinch(["-q", "hosts"]).stdout.strip(), "alpha")
+        self.assertEqual(len(self.run_cinch(["-q", "runs"]).stdout.strip().splitlines()), 1)
+
+        # 5. failure auto-dumps ONLY the failed step's captured stdout+stderr (not prior passing steps)
+        write_text(
+            self.repo / "cinch.toml",
+            (
+                'hosts = ["alpha"]\n'
+                'tasks = ["run update", "run fail-step", "run health"]\n'
+                'layers = ["common", "hosts/{host}"]\n'
+                'state = "var/lib/cinch"\n'
+            ),
+        )
+        fail = self.run_cinch(["-q", "-y"], check=False)
+        self.assertNotEqual(fail.returncode, 0)
+        self.assertIn("cinch: alpha: running update", fail.stderr)
+        self.assertIn("cinch: alpha: running fail-step", fail.stderr)
+        self.assertNotIn("UPDATE_STDOUT_NOISE", fail.stderr)
+        self.assertNotIn("UPDATE_STDERR_NOISE", fail.stderr)
+        self.assertIn("FAIL_STEP_STDOUT", fail.stderr)
+        self.assertIn("FAIL_STEP_STDERR", fail.stderr)
+        self.assertNotIn("cinch: alpha: running health", fail.stderr)
+
+        # with -k (--keep-going), failed step dumps output while subsequent passing step stays quiet
+        keep = self.run_cinch(["-q", "-y", "-k"], check=False)
+        self.assertNotEqual(keep.returncode, 0)
+        self.assertIn("FAIL_STEP_STDOUT", keep.stderr)
+        self.assertIn("FAIL_STEP_STDERR", keep.stderr)
+        self.assertIn("cinch: alpha: running health", keep.stderr)
+        self.assertNotIn("HEALTH_STDOUT_NOISE", keep.stderr)
+
+        # failing hook during quiet push dumps hook stdout/stderr
+        write_text(self.repo / "common/overlay/etc/app.conf", "v2\n")
+        write_text(
+            self.repo / "common/toolbox/bad-hook",
+            "#!/bin/sh\nprintf 'BAD_HOOK_OUT\\n'\nprintf 'BAD_HOOK_ERR\\n' >&2\nexit 3\n",
+            mode=0o755,
+        )
+        write_text(self.repo / "common/hooks", "etc/app.conf bad-hook\n")
+        hook_fail = self.run_cinch(["-q", "-y", "push"], check=False)
+        self.assertNotEqual(hook_fail.returncode, 0)
+        self.assertIn("BAD_HOOK_OUT", hook_fail.stderr)
+        self.assertIn("BAD_HOOK_ERR", hook_fail.stderr)
+
+        # locked host during quiet send_stage dumps captured lock error and exits non-zero
+        lock_dir = self.root / STATE_REL / "lock"
+        lock_dir.mkdir(parents=True)
+        try:
+            locked = self.run_cinch(["-q", "-y", "push"], check=False)
+            self.assertNotEqual(locked.returncode, 0)
+            self.assertIn("locked", locked.stderr)
+        finally:
+            lock_dir.rmdir()
+
+        # local host transport works in quiet mode too
+        local_host = socket.gethostname().split(".")[0]
+        local_root = self.tmp / "local-quiet-root"
+        local_root.mkdir()
+        write_text(self.repo / f"hosts/{local_host}/overlay/etc/local-q", "lq\n")
+        write_text(self.repo / "common/hooks", "")
+        local_ok = self.run_cinch(
+            ["-q", "-y", "-H", local_host, "--root", str(local_root), "push"],
+            use_root=False,
+        )
+        self.assertEqual(local_ok.stdout, "")
+        self.assertIn(f"cinch: {local_host}: pushing", local_ok.stderr)
+        self.assertNotIn("etc/local-q", local_ok.stderr)
+        self.assertEqual((local_root / "etc/local-q").read_text(), "lq\n")
+
+        # offline cinch-host -q enforces guards and works under busybox sh
+        host_bin = self.root / STATE_REL / "stage/cinch-host"
+        off_guard = subprocess.run(
+            [str(host_bin), "-q", "push"], capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(off_guard.returncode, 0)
+        off_conflict = subprocess.run(
+            [str(host_bin), "-q", "-v", "-y", "push"], capture_output=True, text=True, check=False
+        )
+        self.assertNotEqual(off_conflict.returncode, 0)
+
+        busybox = shutil.which("busybox")
+        if busybox:
+            sh_dir = self.tmp / "bb-quiet-bin"
+            sh_dir.mkdir()
+            os.symlink(busybox, sh_dir / "sh")
+            bb_env = {"PATH": f"{sh_dir}:{os.environ['PATH']}"}
+            bb_ok = self.run_cinch(["-q", "-y", "run", "health"], extra_env=bb_env)
+            self.assertEqual(bb_ok.stdout, "")
+            self.assertNotIn("HEALTH_STDOUT_NOISE", bb_ok.stderr)
+            bb_fail = self.run_cinch(["-q", "-y", "run", "fail-step"], extra_env=bb_env, check=False)
+            self.assertNotEqual(bb_fail.returncode, 0)
+            self.assertIn("FAIL_STEP_STDOUT", bb_fail.stderr)
+            self.assertIn("FAIL_STEP_STDERR", bb_fail.stderr)
 
 
 if __name__ == "__main__":

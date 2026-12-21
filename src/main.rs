@@ -17,7 +17,7 @@ use config::{validate_host, validate_tool, Config, Operation};
 use stage::{build_stage, cache_stage_dir, cleanup_stage_dir};
 use transport::{
     host_shell_cmd, local_hostname, run_interactive_shell, run_shell_on_host, runs_shell_cmd,
-    send_stage, shell_quote, PREVIEW_SUBDIR, STAGE_SUBDIR,
+    send_stage, shell_quote, Verbosity, PREVIEW_SUBDIR, STAGE_SUBDIR,
 };
 
 const DEFAULT_REPO: &str = ".";
@@ -26,6 +26,7 @@ const BATCH_ENV: &str = "CINCH_BATCH";
 const NO_BLOBS_ENV: &str = "CINCH_NO_BLOBS";
 const KEEP_GOING_ENV: &str = "CINCH_KEEP_GOING";
 const VERBOSE_ENV: &str = "CINCH_VERBOSE";
+const QUIET_ENV: &str = "CINCH_QUIET";
 const FORCE_ENV: &str = "CINCH_FORCE";
 
 #[derive(Parser)]
@@ -62,6 +63,10 @@ struct Cli {
     /// stream rsync progress and verbose output directly
     #[arg(short = 'v', long = "verbose", global = true)]
     verbose: bool,
+
+    /// suppress child command output on success, showing only cinch step lines
+    #[arg(short = 'q', long = "quiet", global = true, conflicts_with = "verbose")]
+    quiet: bool,
 
     /// override safety or drain gates in hooks and tools (sets CINCH_FORCE=1)
     #[arg(short = 'f', long = "force", global = true)]
@@ -117,7 +122,7 @@ struct ExecCtx<'a> {
     batch: bool,
     no_blobs: bool,
     keep_going: bool,
-    verbose: bool,
+    verbosity: Verbosity,
     force: bool,
 }
 
@@ -130,6 +135,20 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    let verbose = cli.verbose || env::var(VERBOSE_ENV).ok().as_deref() == Some("1");
+    let quiet = cli.quiet || env::var(QUIET_ENV).ok().as_deref() == Some("1");
+    if quiet && verbose {
+        return Err(
+            "cannot combine --quiet / CINCH_QUIET with --verbose / CINCH_VERBOSE".to_string(),
+        );
+    }
+    let verbosity = if quiet {
+        Verbosity::Quiet
+    } else if verbose {
+        Verbosity::Verbose
+    } else {
+        Verbosity::Normal
+    };
     let cfg = Config::load(&cli.repo)?;
     let ctx = ExecCtx {
         repo: &cli.repo,
@@ -139,7 +158,7 @@ fn run() -> Result<(), String> {
         batch: cli.yes || env::var(BATCH_ENV).ok().as_deref() == Some("1"),
         no_blobs: cli.no_blobs || env::var(NO_BLOBS_ENV).ok().as_deref() == Some("1"),
         keep_going: cli.keep_going || env::var(KEEP_GOING_ENV).ok().as_deref() == Some("1"),
-        verbose: cli.verbose || env::var(VERBOSE_ENV).ok().as_deref() == Some("1"),
+        verbosity,
         force: cli.force || env::var(FORCE_ENV).ok().as_deref() == Some("1"),
     };
 
@@ -173,7 +192,7 @@ fn run() -> Result<(), String> {
                 &root,
                 &dir,
                 !ctx.no_blobs,
-                ctx.verbose,
+                ctx.verbosity,
             )
         }
         Some(Command::Rollback { run }) => {
@@ -209,6 +228,9 @@ fn cmd_shell(
     pos_host: Option<String>,
     cmd_override: &[String],
 ) -> Result<(), String> {
+    if ctx.verbosity == Verbosity::Quiet {
+        return Err("cannot use --quiet with shell".to_string());
+    }
     let target = match (pos_host, cli_hosts) {
         (Some(_), h) if !h.is_empty() => {
             return Err("specify a host either positionally or with --hosts, not both".to_string());
@@ -242,6 +264,13 @@ fn cmd_tasks(ctx: &ExecCtx, cli_hosts: &[String]) -> Result<(), String> {
                  (set 'tasks' or '[host.{host}].tasks' in cinch.toml)"
             ));
         };
+        if ctx.verbosity == Verbosity::Quiet
+            && !ctx.dry_run
+            && !ctx.batch
+            && ops.iter().any(|op| !matches!(op, Operation::Runs))
+        {
+            return Err("--quiet requires --yes / CINCH_BATCH=1 (or --dry-run)".to_string());
+        }
         if hosts.len() > 1
             && !ctx.cfg.host_tasks.contains_key(host)
             && ops
@@ -303,6 +332,10 @@ fn exec_host_ops(
             validate_tool(tool)?;
         }
     }
+    let quiet = ctx.verbosity == Verbosity::Quiet;
+    if quiet && !ctx.dry_run && !ctx.batch && ops.iter().any(|op| !matches!(op, Operation::Runs)) {
+        return Err("--quiet requires --yes / CINCH_BATCH=1 (or --dry-run)".to_string());
+    }
     let root = ctx.cfg.root_for(host, ctx.cli_root)?;
     let state = ctx.cfg.state_for(host);
     let needs_stage = ops
@@ -319,7 +352,7 @@ fn exec_host_ops(
             &root,
             &local_stage,
             include_blobs,
-            ctx.verbose,
+            ctx.verbosity,
         )?;
         eprintln!("cinch: {host}: syncing");
         if local_stage.join("blobs").is_dir() {
@@ -331,7 +364,7 @@ fn exec_host_ops(
             &root,
             state,
             PREVIEW_SUBDIR,
-            ctx.verbose,
+            ctx.verbosity,
         );
         cleanup_stage_dir(&local_stage);
         send_res?;
@@ -344,7 +377,12 @@ fn exec_host_ops(
         steps.push(step);
         interactive |= op_interactive;
     }
-    run_shell_on_host(host, &join_shell_steps(&steps, ctx.keep_going), interactive)
+    run_shell_on_host(
+        host,
+        &join_shell_steps(&steps, ctx.keep_going),
+        interactive,
+        quiet,
+    )
 }
 
 fn op_shell_step(
@@ -363,8 +401,10 @@ fn op_shell_step(
     if ctx.batch {
         flags.push("-y");
     }
-    if ctx.verbose {
-        flags.push("-v");
+    match ctx.verbosity {
+        Verbosity::Verbose => flags.push("-v"),
+        Verbosity::Quiet => flags.push("-q"),
+        Verbosity::Normal => {}
     }
     if ctx.force {
         flags.push("-f");
